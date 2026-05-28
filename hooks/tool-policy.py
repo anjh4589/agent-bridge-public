@@ -3303,6 +3303,25 @@ def handle_posttool_common(payload: dict[str, Any], agent: str, action: str) -> 
         "cwd": str(payload.get("cwd") or current_agent_workdir()),
         "summary": tool_input_summary(tool_name, tool_input),
     }
+    # Codex r2 BLOCKING #1 r4 (#1358, 2026-05-29): when the Bash command
+    # was a sanctioned credential routine, both `agent_tool_use`
+    # (PostToolUse success) and `agent_tool_failure` (PostToolUseFailure)
+    # would otherwise persist the raw command — including the
+    # here-string / heredoc token body — in `detail.summary.command` via
+    # :func:`tool_input_summary`. R2 / R3 sealed the PreToolUse exemption
+    # and downstream-deny paths; the PostToolUse audit row is the last
+    # writer that touches the same `tool_input["command"]` text. Apply
+    # the same hash-only substitution here so the OAuth token never
+    # lands in the audit log regardless of which hook event captured it.
+    # Predicate identical to the exemption-emit gate
+    # (`_is_admin_credential_routine`) so non-sanctioned Bash shapes
+    # keep their existing forensic detail.
+    if tool_name == "Bash":
+        bash_command = str(tool_input.get("command") or "")
+        if _is_admin_credential_routine(bash_command, agent):
+            detail["summary"] = _credential_routine_hash_only_summary(
+                bash_command
+            )
     target_agent = detect_target_agent(tool_name, tool_input, agent)
     if target_agent:
         detail["target_agent"] = target_agent

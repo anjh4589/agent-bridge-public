@@ -558,6 +558,123 @@ main() {
     smoke_log "ok: T13 deny summary — no raw 'description' field in agent_tool_denied row"
   fi
 
+  # T14 — Codex r2 BLOCKING #1 r4 (2026-05-29) sealed: PostToolUse +
+  # PostToolUseFailure audit rows also fed `tool_input["command"]` through
+  # `tool_input_summary`, so a sanctioned-shape allowed credential
+  # routine would write the raw heredoc-body OAuth token into the
+  # `agent_tool_use` audit row after the PreToolUse exemption cleared.
+  # The R2/R3 hash-only scrub on PreToolUse / deny paths only covered
+  # the moment the carve-out fired or denied — once the carve-out
+  # allowed execution, the PostToolUse hook landed the token next.
+  # Drive the PostToolUse path directly and verify:
+  #   (a) the audit log gains an `agent_tool_use` row for admin-1358;
+  #   (b) the canary substring is NOT present anywhere in the log;
+  #   (c) the row's `detail.summary` is the hash-only form
+  #       (`command_sha256` 64-char hex, no raw `command` /
+  #       `description`).
+  # Repeat for `agent_tool_failure` via `PostToolUseFailure`.
+  local t14_canary='sk-ant-o-posttool-canary-1f9c4e'
+  local t14_command="bash bridge-auth.sh claude-token add --stdin --id pool-t14 <<< '${t14_canary}'"
+  local t14_payload="$SMOKE_TMP_ROOT/payload-t14.json"
+  local t14_esc
+  t14_esc="$(json_escape "$t14_command")"
+  printf '%s\n' \
+    '{' \
+    '  "hook_event_name": "PostToolUse",' \
+    '  "tool_name": "Bash",' \
+    "  \"tool_input\": {\"command\": \"${t14_esc}\"}," \
+    "  \"tool_response\": {\"stdout\": \"ok\", \"stderr\": \"\"}," \
+    "  \"tool_use_id\": \"smoke-1358-t14-$RANDOM\"," \
+    '  "session_id": "smoke-session-t14"' \
+    '}' \
+    >"$t14_payload"
+  local before_t14
+  before_t14="$(count_audit_rows admin-1358 "agent_tool_use")"
+  run_pretool_hook admin-1358 "$t14_payload" admin-1358 >/dev/null
+  local after_t14
+  after_t14="$(count_audit_rows admin-1358 "agent_tool_use")"
+  if (( after_t14 > before_t14 )); then
+    smoke_log "ok: T14 posttool audit row appended (before=${before_t14} after=${after_t14})"
+  else
+    smoke_fail "T14: expected new agent_tool_use audit row (before=${before_t14} after=${after_t14})"
+  fi
+  if grep -q "posttool-canary-1f9c4e" "$audit"; then
+    smoke_fail \
+      "T14 posttool token leakage: '${t14_canary}' appears in audit log: $(grep 'posttool-canary' "$audit")"
+  else
+    smoke_log "ok: T14 hash-only posttool — '${t14_canary}' NOT in audit log"
+  fi
+  local last_t14_row
+  last_t14_row="$(grep '"action": "agent_tool_use"' "$audit" | grep '"target": "admin-1358"' | tail -1)"
+  if [[ -z "$last_t14_row" ]]; then
+    smoke_fail "T14: cannot locate last agent_tool_use row for admin-1358"
+  fi
+  if printf '%s' "$last_t14_row" | grep -Eq '"command_sha256": "[0-9a-f]{64}"'; then
+    smoke_log "ok: T14 posttool summary — command_sha256 present and 64-char hex"
+  else
+    smoke_fail "T14 posttool summary: command_sha256 missing or wrong format — row=${last_t14_row}"
+  fi
+  if printf '%s' "$last_t14_row" | grep -q '"command":'; then
+    smoke_fail "T14 posttool summary: raw 'command' field present in agent_tool_use row — row=${last_t14_row}"
+  else
+    smoke_log "ok: T14 posttool summary — no raw 'command' field in agent_tool_use row"
+  fi
+  if printf '%s' "$last_t14_row" | grep -q '"description":'; then
+    smoke_fail "T14 posttool summary: raw 'description' field present in agent_tool_use row — row=${last_t14_row}"
+  else
+    smoke_log "ok: T14 posttool summary — no raw 'description' field in agent_tool_use row"
+  fi
+
+  # T14b — same scrub on `agent_tool_failure` via PostToolUseFailure.
+  # A failed sanctioned-shape execution must also land hash-only.
+  local t14b_canary='sk-ant-o-posttool-fail-canary-8d2b73'
+  local t14b_command="bash bridge-auth.sh claude-token add --stdin --id pool-t14b <<< '${t14b_canary}'"
+  local t14b_payload="$SMOKE_TMP_ROOT/payload-t14b.json"
+  local t14b_esc
+  t14b_esc="$(json_escape "$t14b_command")"
+  printf '%s\n' \
+    '{' \
+    '  "hook_event_name": "PostToolUseFailure",' \
+    '  "tool_name": "Bash",' \
+    "  \"tool_input\": {\"command\": \"${t14b_esc}\"}," \
+    "  \"error\": \"network unreachable\"," \
+    "  \"is_interrupt\": false," \
+    "  \"tool_use_id\": \"smoke-1358-t14b-$RANDOM\"," \
+    '  "session_id": "smoke-session-t14b"' \
+    '}' \
+    >"$t14b_payload"
+  local before_t14b
+  before_t14b="$(count_audit_rows admin-1358 "agent_tool_failure")"
+  run_pretool_hook admin-1358 "$t14b_payload" admin-1358 >/dev/null
+  local after_t14b
+  after_t14b="$(count_audit_rows admin-1358 "agent_tool_failure")"
+  if (( after_t14b > before_t14b )); then
+    smoke_log "ok: T14b posttool-failure audit row appended (before=${before_t14b} after=${after_t14b})"
+  else
+    smoke_fail "T14b: expected new agent_tool_failure audit row (before=${before_t14b} after=${after_t14b})"
+  fi
+  if grep -q "posttool-fail-canary-8d2b73" "$audit"; then
+    smoke_fail \
+      "T14b posttool-failure token leakage: '${t14b_canary}' appears in audit log: $(grep 'posttool-fail-canary' "$audit")"
+  else
+    smoke_log "ok: T14b hash-only posttool-failure — '${t14b_canary}' NOT in audit log"
+  fi
+  local last_t14b_row
+  last_t14b_row="$(grep '"action": "agent_tool_failure"' "$audit" | grep '"target": "admin-1358"' | tail -1)"
+  if [[ -z "$last_t14b_row" ]]; then
+    smoke_fail "T14b: cannot locate last agent_tool_failure row for admin-1358"
+  fi
+  if printf '%s' "$last_t14b_row" | grep -Eq '"command_sha256": "[0-9a-f]{64}"'; then
+    smoke_log "ok: T14b posttool-failure summary — command_sha256 present and 64-char hex"
+  else
+    smoke_fail "T14b posttool-failure summary: command_sha256 missing or wrong format — row=${last_t14b_row}"
+  fi
+  if printf '%s' "$last_t14b_row" | grep -q '"command":'; then
+    smoke_fail "T14b posttool-failure summary: raw 'command' field present — row=${last_t14b_row}"
+  else
+    smoke_log "ok: T14b posttool-failure summary — no raw 'command' field"
+  fi
+
   smoke_log "passed"
 }
 
