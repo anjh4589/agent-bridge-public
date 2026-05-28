@@ -72,9 +72,16 @@ write_bash_payload() {
 }
 
 run_pretool_hook() {
+  # Codex r1 BLOCKING #2 (2026-05-29): the credential carve-out's
+  # admin check is strict-agreement — env BRIDGE_ADMIN_AGENT_ID AND
+  # SESSION-TYPE.md must both confirm admin. The bash smoke default
+  # passes BRIDGE_ADMIN_AGENT_ID matching the agent id; T11 callers
+  # override the env explicitly to exercise the disagreement case.
   local agent="$1"
   local payload_file="$2"
+  local admin_id="${3:-${BRIDGE_ADMIN_AGENT_ID:-$agent}}"
   BRIDGE_AGENT_ID="$agent" \
+    BRIDGE_ADMIN_AGENT_ID="$admin_id" \
     "$PYTHON_BIN" "$SMOKE_REPO_ROOT/hooks/tool-policy.py" <"$payload_file"
 }
 
@@ -109,14 +116,18 @@ count_audit_rows() {
 }
 
 assert_hook_verdict() {
+  # Optional 5th arg: override BRIDGE_ADMIN_AGENT_ID for the env-roster
+  # disagreement test cases (T11). Default is the agent id itself so the
+  # strict-agreement gate is satisfied when SESSION-TYPE.md=admin.
   local label="$1"
   local agent="$2"
   local command="$3"
   local want="$4"  # ALLOW | DENY
+  local admin_id="${5:-$agent}"
   local payload out got
   payload="$SMOKE_TMP_ROOT/payload-$RANDOM.json"
   write_bash_payload "$payload" "$command"
-  out="$(run_pretool_hook "$agent" "$payload")"
+  out="$(run_pretool_hook "$agent" "$payload" "$admin_id")"
   if [[ "$out" == *'"permissionDecision": "deny"'* ]]; then
     got="DENY"
   else
@@ -245,14 +256,19 @@ main() {
     smoke_fail "T6 audit: missing exemption discriminator field"
   fi
 
-  # T7 — Codex r1 BLOCKING #1 regression: invoke the sanctioned shape
-  # with a here-string body that the redact helper MUST scrub, then
-  # verify no token substring survives in the audit log.
+  # T7 — Codex r1 BLOCKING #1 (r2, 2026-05-29) — hash-only audit row.
+  # Schema now carries `command_sha256` (64-char lowercase hex of the
+  # original command bytes) and NO command text in any form. Invoke
+  # the sanctioned shape with a here-string body and verify:
+  #   (a) no canary substring survives anywhere in the audit log;
+  #   (b) the row carries a 64-char hex `command_sha256` field;
+  #   (c) no `sample` / `summary` / `command` / `description` field is
+  #       present in the row.
   local before_t7
   before_t7="$(count_audit_rows admin-1358 "$action")"
   local token='sk-ant-o-leak-canary-9b3a1d'
   assert_hook_verdict \
-    "T7 audit redaction — here-string body" \
+    "T7 hash-only audit — here-string body" \
     admin-1358 \
     "bash bridge-auth.sh claude-token add --stdin --id pool-a <<< '${token}'" \
     "ALLOW"
@@ -262,13 +278,26 @@ main() {
     smoke_fail \
       "T7 token leakage: here-string body 'leak-canary-9b3a1d' appears in audit log: $(grep 'leak-canary' "$audit")"
   else
-    smoke_log "ok: T7 audit redaction — here-string body 'leak-canary-9b3a1d' NOT in audit log"
+    smoke_log "ok: T7 hash-only — here-string body 'leak-canary-9b3a1d' NOT in audit log"
   fi
-  if grep -q '<<< <REDACTED>' "$audit"; then
-    smoke_log "ok: T7 audit row contains '<<< <REDACTED>' marker"
+  # The last admin-exempted row must carry a 64-char hex command_sha256
+  # field and must NOT carry sample/summary/command/description fields.
+  local last_row
+  last_row="$(grep '"action": "tool_policy_credential_routine_admin_exempted"' "$audit" | tail -1)"
+  if [[ -z "$last_row" ]]; then
+    smoke_fail "T7 schema: cannot locate last admin-exempted audit row"
+  fi
+  if printf '%s' "$last_row" | grep -Eq '"command_sha256": "[0-9a-f]{64}"'; then
+    smoke_log "ok: T7 schema — command_sha256 present and 64-char hex"
   else
-    smoke_fail "T7 audit redaction: expected '<<< <REDACTED>' marker absent — $(tail -1 "$audit")"
+    smoke_fail "T7 schema: command_sha256 missing or wrong format — row=${last_row}"
   fi
+  for forbidden in '"sample"' '"summary"' '"command":' '"description"'; do
+    if printf '%s' "$last_row" | grep -q "$forbidden"; then
+      smoke_fail "T7 schema: forbidden field ${forbidden} present in admin-exempted row — row=${last_row}"
+    fi
+  done
+  smoke_log "ok: T7 schema — no sample/summary/command/description fields"
 
   # T7-r2 — Codex r2 BLOCKING separator-smuggling sealed at the
   # PreToolUse hook layer. Each bypass shape carries `sk-ant-o…`
@@ -364,13 +393,14 @@ main() {
       "T10-r5 leakage: post-EOF shape emitted exemption audit (before=${before_t10_count} after=${after_t10_count})"
   fi
 
-  # T8 — argv slug carrying the credential prefix (operator-id-style
-  # smuggling) must also be redacted from the audit log.
+  # T8 — Codex r1 BLOCKING #1 (r2): argv slug carrying the credential
+  # prefix (operator-id-style smuggling) must NOT survive in the
+  # hash-only audit row either. Same hash-only schema check as T7.
   local before_t8
   before_t8="$(count_audit_rows admin-1358 "$action")"
   local prefix_token='sk-ant-o-argv-canary-7e2c4f'
   assert_hook_verdict \
-    "T8 audit redaction — sk-ant-o argv slug" \
+    "T8 hash-only audit — sk-ant-o argv slug" \
     admin-1358 \
     "bash bridge-auth.sh claude-token add --stdin --id ${prefix_token}" \
     "ALLOW"
@@ -380,13 +410,78 @@ main() {
     smoke_fail \
       "T8 token leakage: sk-ant-o argv slug 'argv-canary-7e2c4f' appears in audit log: $(grep 'argv-canary' "$audit")"
   else
-    smoke_log "ok: T8 audit redaction — argv 'argv-canary-7e2c4f' NOT in audit log"
+    smoke_log "ok: T8 hash-only — argv 'argv-canary-7e2c4f' NOT in audit log"
   fi
-  if grep -q "sk-ant-o<REDACTED>" "$audit"; then
-    smoke_log "ok: T8 audit row contains 'sk-ant-o<REDACTED>' marker"
+  # Also confirm raw 'sk-ant-o' does not appear in the last
+  # admin-exempted row (the canary should be the only sk-ant-o source).
+  local last_t8_row
+  last_t8_row="$(grep '"action": "tool_policy_credential_routine_admin_exempted"' "$audit" | tail -1)"
+  if printf '%s' "$last_t8_row" | grep -q 'sk-ant-o'; then
+    smoke_fail "T8 schema: 'sk-ant-o' substring leaked into admin-exempted row — row=${last_t8_row}"
+  fi
+  if printf '%s' "$last_t8_row" | grep -Eq '"command_sha256": "[0-9a-f]{64}"'; then
+    smoke_log "ok: T8 schema — command_sha256 present and 64-char hex"
   else
-    smoke_fail "T8 audit redaction: expected 'sk-ant-o<REDACTED>' marker absent — $(tail -1 "$audit")"
+    smoke_fail "T8 schema: command_sha256 missing or wrong format — row=${last_t8_row}"
   fi
+
+  # T11 — Codex r1 BLOCKING #2 (2026-05-29) — env-roster strict-
+  # agreement gate. BRIDGE_ADMIN_AGENT_ID=admin-1358 but SESSION-TYPE.md
+  # for admin-1358 is downgraded to ops. The carve-out MUST deny so the
+  # substring rule fires; the audit count for admin-1358 must NOT
+  # increment past this shape.
+  local before_t11
+  before_t11="$(count_audit_rows admin-1358 "$action")"
+  printf -- '- session type: ops\n' >"$BRIDGE_AGENT_HOME_ROOT/admin-1358/SESSION-TYPE.md"
+  assert_hook_verdict \
+    "T11 env=admin-1358 + SESSION-TYPE.md=ops (env-spoof)" \
+    admin-1358 \
+    "bash bridge-auth.sh claude-token add --stdin --id pool-a <<< 'sk-ant-o-canary-t11'" \
+    "DENY" \
+    "admin-1358"
+  local after_t11
+  after_t11="$(count_audit_rows admin-1358 "$action")"
+  if (( after_t11 == before_t11 )); then
+    smoke_log "ok: T11 env-spoof did NOT emit exemption audit row (before=${before_t11} after=${after_t11})"
+  else
+    smoke_fail \
+      "T11 leakage: env-spoof shape emitted exemption audit (before=${before_t11} after=${after_t11})"
+  fi
+  # T11b — env unset (or pointing elsewhere) + SESSION-TYPE.md=admin
+  # for the agent: roster alone is not enough. Restore admin
+  # SESSION-TYPE.md for admin-1358 and point env at a different id.
+  printf -- '- session type: admin\n' >"$BRIDGE_AGENT_HOME_ROOT/admin-1358/SESSION-TYPE.md"
+  local before_t11b
+  before_t11b="$(count_audit_rows admin-1358 "$action")"
+  assert_hook_verdict \
+    "T11b env=other-id + SESSION-TYPE.md=admin (roster alone)" \
+    admin-1358 \
+    "bash bridge-auth.sh claude-token add --stdin --id pool-a <<< 'sk-ant-o-canary-t11b'" \
+    "DENY" \
+    "some-other-admin"
+  local after_t11b
+  after_t11b="$(count_audit_rows admin-1358 "$action")"
+  if (( after_t11b == before_t11b )); then
+    smoke_log "ok: T11b roster-alone did NOT emit exemption audit row (before=${before_t11b} after=${after_t11b})"
+  else
+    smoke_fail \
+      "T11b leakage: roster-alone shape emitted exemption audit (before=${before_t11b} after=${after_t11b})"
+  fi
+
+  # T12 — env-roster agreement: BRIDGE_ADMIN_AGENT_ID=admin-1358 AND
+  # SESSION-TYPE.md=admin -> ALLOW + audit emit. This is the canonical
+  # admin rotation path; ensures the strict-agreement gate did not
+  # over-deny the legitimate flow.
+  local before_t12
+  before_t12="$(count_audit_rows admin-1358 "$action")"
+  assert_hook_verdict \
+    "T12 env=admin-1358 + SESSION-TYPE.md=admin (both agree)" \
+    admin-1358 \
+    "bash bridge-auth.sh claude-token add --stdin --id pool-a" \
+    "ALLOW" \
+    "admin-1358"
+  assert_audit_row_added \
+    "T12 audit emit" admin-1358 "$action" "$before_t12"
 
   smoke_log "passed"
 }

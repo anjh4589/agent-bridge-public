@@ -11,9 +11,12 @@
 # Layer 2: the sibling .sh script invokes the real PreToolUse hook
 # with stdin JSON and asserts the actual permissionDecision.
 
+import hashlib
 import importlib.util
+import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
 
@@ -30,6 +33,12 @@ def main() -> int:
     os.environ["BRIDGE_AGENT_HOME_ROOT"] = f"{tmpdir}/agents"
     os.environ["BRIDGE_AUDIT_LOG"] = f"{tmpdir}/audit.jsonl"
     os.environ["BRIDGE_LOG_DIR"] = f"{tmpdir}/logs"
+    # Codex r1 BLOCKING #2 (2026-05-29): the carve-out now requires
+    # BOTH env-asserted admin AND SESSION-TYPE.md=admin. Default the
+    # env to the admin agent so the sanctioned-shape cases below match;
+    # individual cases override `BRIDGE_ADMIN_AGENT_ID` directly when
+    # they need to exercise the env/roster disagreement gate.
+    os.environ["BRIDGE_ADMIN_AGENT_ID"] = "admin-1358"
     admin_home = pathlib.Path(tmpdir) / "agents" / "admin-1358"
     admin_home.mkdir(parents=True, exist_ok=True)
     (admin_home / "SESSION-TYPE.md").write_text("- session type: admin\n")
@@ -345,53 +354,89 @@ def main() -> int:
         else:
             print(f"  PASS  [{label}]")
 
-    # Codex r1 BLOCKING #1 (2026-05-29) — redact helper unit cases.
-    # The carve-out widens the credential-substring deny, so the audit
-    # row could otherwise leak token contents from here-string bodies
-    # or `sk-ant-o…` argv slugs. Verify `_redact_credential_routine_text`
-    # scrubs the four classes.
-    redact = module._redact_credential_routine_text
-    redact_cases: list[tuple[str, str, str]] = [
-        # (label, input, must-not-contain canary substring)
+    # Codex r1 BLOCKING #2 (2026-05-29) — env-roster strict-agreement
+    # gate. The credential carve-out's admin check is stricter than the
+    # generic `is_admin_agent` predicate: BOTH `BRIDGE_ADMIN_AGENT_ID`
+    # env AND `SESSION-TYPE.md == admin` must agree. Spoofing one
+    # without the other (the "admin-id env exported into a non-admin
+    # session" attack) must NOT widen the carve-out.
+    sanctioned = "bash bridge-auth.sh claude-token add --stdin --id pool-a"
+    saved_admin_env = os.environ.get("BRIDGE_ADMIN_AGENT_ID", "")
+    strict_cases: list[tuple[str, str | None, str, str, bool]] = [
+        # (label, env BRIDGE_ADMIN_AGENT_ID, agent, SESSION-TYPE content, expected)
         (
-            "redact here-string single-quoted body",
-            "bash bridge-auth.sh claude-token add --stdin --id pool-a <<< 'sk-ant-o-canary-A'",
-            "canary-A",
+            "T11 env=admin-1358 + SESSION-TYPE.md=ops -> DENY (env spoof, roster disagrees)",
+            "admin-1358",
+            "admin-1358",
+            "- session type: ops\n",
+            False,
         ),
         (
-            "redact here-string double-quoted body",
-            'bash bridge-auth.sh claude-token add --stdin --id pool-a <<< "sk-ant-o-canary-B"',
-            "canary-B",
+            "T11b env unset + SESSION-TYPE.md=admin -> DENY (roster alone, env missing)",
+            None,
+            "admin-1358",
+            "- session type: admin\n",
+            False,
         ),
         (
-            "redact here-string bare-word body",
-            "bash bridge-auth.sh claude-token add --stdin --id pool-a <<< sk-ant-o-canary-C",
-            "canary-C",
+            "T11c env=other-id + SESSION-TYPE.md=admin -> DENY (env points elsewhere)",
+            "some-other-admin",
+            "admin-1358",
+            "- session type: admin\n",
+            False,
         ),
         (
-            "redact heredoc body",
-            "bash bridge-auth.sh claude-token add --stdin --id pool-a <<EOF\nsk-ant-o-canary-D\nEOF",
-            "canary-D",
+            "T11d env=admin-1358 + SESSION-TYPE.md missing -> DENY (roster file absent)",
+            "admin-1358",
+            "admin-1358",
+            "",  # empty string sentinel — delete the file
+            False,
         ),
         (
-            "redact sk-ant-o argv slug",
-            "bash bridge-auth.sh claude-token add --stdin --id sk-ant-o-canary-E",
-            "canary-E",
+            "T12 env=admin-1358 + SESSION-TYPE.md=admin -> ALLOW (both agree)",
+            "admin-1358",
+            "admin-1358",
+            "- session type: admin\n",
+            True,
         ),
     ]
-    for label, text, canary in redact_cases:
-        out = redact(text)
-        if canary in out:
+    for label, env_val, agent, session_type, want in strict_cases:
+        if env_val is None:
+            os.environ.pop("BRIDGE_ADMIN_AGENT_ID", None)
+        else:
+            os.environ["BRIDGE_ADMIN_AGENT_ID"] = env_val
+        home = pathlib.Path(tmpdir) / "agents" / agent
+        home.mkdir(parents=True, exist_ok=True)
+        session_path = home / "SESSION-TYPE.md"
+        if session_type:
+            session_path.write_text(session_type)
+        else:
+            if session_path.exists():
+                session_path.unlink()
+        try:
+            got = bool(check(sanctioned, agent))
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"  FAIL  [{label}] raised {type(exc).__name__}: {exc}")
+            continue
+        if got != want:
             failures.append(
-                f"  FAIL  [redact:{label}] token canary {canary!r} survived: {out!r}"
+                f"  FAIL  [{label}] _is_admin_credential_routine returned {got}, want {want}"
             )
         else:
-            print(f"  PASS  [redact:{label}] canary {canary!r} scrubbed")
+            print(f"  PASS  [{label}]")
+    # Restore default env so the regression guard below runs in the
+    # known default state.
+    if saved_admin_env:
+        os.environ["BRIDGE_ADMIN_AGENT_ID"] = saved_admin_env
+    else:
+        os.environ.pop("BRIDGE_ADMIN_AGENT_ID", None)
+    (admin_home / "SESSION-TYPE.md").write_text("- session type: admin\n")
 
-    # T6 teeth — remove admin role from the env / SESSION-TYPE.md and
-    # re-check that an otherwise sanctioned shape stops matching. The
-    # brief specifies this as the regression guard: "admin role 분기 제거
-    # → T1 fail".
+    # T6 teeth — remove admin role from SESSION-TYPE.md (env retained
+    # as admin-1358) and re-check that an otherwise sanctioned shape
+    # stops matching. With the new strict-agreement gate this also
+    # confirms a roster downgrade alone is enough to disarm the carve-
+    # out even when the env still points at the same agent id.
     (admin_home / "SESSION-TYPE.md").write_text("- session type: ops\n")
     text = "bash bridge-auth.sh claude-token add --stdin --id pool-a"
     got = bool(check(text, "admin-1358"))
@@ -403,17 +448,91 @@ def main() -> int:
     else:
         print(
             "  PASS  [T6-teeth] sanctioned shape no longer matches after demote "
-            "(admin role gate proven necessary)"
+            "(strict-agreement gate proven necessary)"
         )
+
+    # Codex r1 BLOCKING #1 (r2, 2026-05-29) — hash-only audit emit.
+    # The audit row schema is hash-only: `command_sha256` carries the
+    # SHA-256 of the original command bytes; no `sample`, no `summary`,
+    # no command text in any form. Invoke the emit helper directly and
+    # assert the schema shape.
+    (admin_home / "SESSION-TYPE.md").write_text("- session type: admin\n")
+    os.environ["BRIDGE_ADMIN_AGENT_ID"] = "admin-1358"
+    audit_path = pathlib.Path(os.environ["BRIDGE_AUDIT_LOG"])
+    if audit_path.exists():
+        audit_path.unlink()
+    canary = "bash bridge-auth.sh claude-token add --stdin --id pool-canary-1358 <<< 'sk-ant-o-leak-canary-r2'"
+    expected_sha = hashlib.sha256(canary.encode("utf-8")).hexdigest()
+    module._emit_credential_routine_admin_exempted_audit(
+        "admin-1358",
+        text=canary,
+        tool_input={"command": canary, "description": "smoke r2 canary"},
+    )
+    if not audit_path.exists():
+        failures.append("  FAIL  [audit-schema] audit log not written")
+    else:
+        lines = [ln for ln in audit_path.read_text().splitlines() if ln.strip()]
+        if not lines:
+            failures.append("  FAIL  [audit-schema] audit log empty")
+        else:
+            row = json.loads(lines[-1])
+            detail = row.get("detail", {})
+            ok = True
+            if detail.get("tool") != "Bash":
+                failures.append(f"  FAIL  [audit-schema] tool != 'Bash': {detail!r}")
+                ok = False
+            if detail.get("surface") != "raw_credentials_mention":
+                failures.append(f"  FAIL  [audit-schema] surface mismatch: {detail!r}")
+                ok = False
+            if detail.get("exemption") != "credential_routine_admin":
+                failures.append(f"  FAIL  [audit-schema] exemption mismatch: {detail!r}")
+                ok = False
+            cmd_hash = detail.get("command_sha256")
+            if not isinstance(cmd_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", cmd_hash):
+                failures.append(
+                    f"  FAIL  [audit-schema] command_sha256 invalid format: {cmd_hash!r}"
+                )
+                ok = False
+            if cmd_hash != expected_sha:
+                failures.append(
+                    f"  FAIL  [audit-schema] command_sha256={cmd_hash} != expected={expected_sha}"
+                )
+                ok = False
+            # No command text in any form.
+            forbidden_fields = ("sample", "summary", "command", "description")
+            for field in forbidden_fields:
+                if field in detail:
+                    failures.append(
+                        f"  FAIL  [audit-schema] detail carries forbidden field {field!r}: {detail!r}"
+                    )
+                    ok = False
+            # Canary substring must NOT survive anywhere in the serialised row.
+            row_str = json.dumps(row)
+            if "leak-canary-r2" in row_str or "sk-ant-o" in row_str:
+                failures.append(
+                    f"  FAIL  [audit-schema] canary substring leaked into audit row: {row_str}"
+                )
+                ok = False
+            if "pool-canary-1358" in row_str:
+                failures.append(
+                    f"  FAIL  [audit-schema] argv slug 'pool-canary-1358' leaked into audit row: {row_str}"
+                )
+                ok = False
+            if ok:
+                print(
+                    "  PASS  [audit-schema] hash-only row carries command_sha256, "
+                    "no command text in any form"
+                )
 
     if failures:
         print(f"\n{len(failures)} failure(s):", file=sys.stderr)
         for f in failures:
             print(f, file=sys.stderr)
         return 1
+    total = len(cases) + len(strict_cases) + 1 + 1  # cases + strict + T6-teeth + audit-schema
     print(
         f"\n[smoke:1358-admin-credential-routine-exempt] "
-        f"all {len(cases) + len(redact_cases) + 1} unit cases passed"
+        f"all {total} unit cases passed"
     )
     return 0
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pwd
@@ -2119,86 +2120,30 @@ def _emit_admin_bridge_verb_denied_shape_audit(
     )
 
 
-# Issue #1358 — credential-routine audit redaction.
+# Issue #1358 — credential-routine audit emit.
 #
-# Codex r1 BLOCKING #1: the sanctioned shape includes optional here-string
-# / heredoc body that carries the OAuth token. The token is therefore in
-# the command text (argv from bash's perspective) even though it never
-# lands in the wrapper's argv (the wrapper reads it from stdin). Writing
-# the raw command to the audit `sample` / `summary.command` would
-# persist the token to the audit log — same exfil class as the substring
-# deny was designed to prevent.
+# Codex r1 BLOCKING #1 (initial): the sanctioned shape includes optional
+# here-string / heredoc body that carries the OAuth token, so writing
+# the raw command text to the audit log would persist the token. The
+# initial r1 fix redacted the body content but still wrote a (redacted)
+# copy of the command to ``sample`` / ``summary.command``.
 #
-# Redact three classes BEFORE write:
+# Codex r1 BLOCKING #1 (r2, 2026-05-29): the brief required HASH-ONLY —
+# no command text in any form. A redacted-but-still-text field is one
+# regex miss away from leaking the token (e.g. if a future shell
+# operator embeds the token in a shape the redactor does not recognise).
+# The new schema therefore carries ONLY the SHA-256 of the original
+# command bytes (``command_sha256``), so the audit row remains a
+# forensic anchor (operators can hash the suspected command and grep
+# for the hash) while carrying zero command text.
 #
-#   1. Here-string and heredoc bodies. The body is the operator's secret
-#      payload; the structural opener (``<<< ''`` or ``<<EOF`` …
-#      ``EOF``) is enough for forensic reconstruction of the command
-#      shape.
-#   2. The Claude OAuth setup-token prefix (``sk-ant-o…``) plus its
-#      trailing payload. Captured even outside heredoc bodies in case
-#      the operator passes the token via an `--id` slug carrying the
-#      prefix (the smoke covers this shape — see T6 / T3 fixtures).
-#   3. The remaining four credential substrings (``.credentials.json``
-#      coupled with ``.claude``, ``CLAUDE_CODE_OAUTH_TOKEN``,
-#      ``launch-secrets.env``, ``claude-oauth-tokens.json``) — these
-#      don't carry the live token, but they are the exact denylist the
-#      substring rule mirrors, so a consistent redaction policy keeps
-#      the audit log uniform.
-_CREDENTIAL_TOKEN_REDACT_RE = re.compile(r"sk-ant-o[A-Za-z0-9_-]*")
-# Heredoc body redaction operates on a single command. The opener is
-# kept (so forensic readers can see "here-string was used") and the
-# body is replaced with `<REDACTED>` to preserve length cues without
-# leaking content. Single-quote / double-quote variants both covered.
-_HERESTRING_BODY_REDACT_RE = re.compile(
-    r"(<<<)\s*('(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|\S+)"
-)
-_HEREDOC_BODY_REDACT_RE = re.compile(
-    r"(<<-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2(\n)(.*?)(\n\3)",
-    re.DOTALL,
-)
-
-
-def _redact_credential_routine_text(text: str) -> str:
-    """Return *text* with credential-bearing content redacted for audit
-    write (issue #1358, codex r1 BLOCKING #1).
-
-    Replaces heredoc / here-string bodies with ``<REDACTED>`` (preserves
-    the opener and the heredoc delimiter so forensic readers can see
-    the shape), and replaces every ``sk-ant-o[A-Za-z0-9_-]*`` substring
-    with ``sk-ant-o<REDACTED>``. Apply BEFORE :func:`truncate_text` so
-    redaction is content-aware rather than tail-clipped.
-    """
-    # Strip here-string bodies first: `... <<< '<token>'` -> `... <<< <REDACTED>`
-    text = _HERESTRING_BODY_REDACT_RE.sub(r"\1 <REDACTED>", text)
-    # Strip heredoc bodies between matching delimiters:
-    # `... <<EOF\n<token>\nEOF` -> `... <<EOF\n<REDACTED>\nEOF`
-    text = _HEREDOC_BODY_REDACT_RE.sub(r"\1\2\3\2\4<REDACTED>\6", text)
-    # Redact any remaining sk-ant-o prefix substring (covers the
-    # operator-id-via-prefix smuggling shape `--id sk-ant-o…` and any
-    # leaked token in argv).
-    text = _CREDENTIAL_TOKEN_REDACT_RE.sub("sk-ant-o<REDACTED>", text)
-    return text
-
-
-def _redacted_bash_summary(tool_input: dict[str, Any]) -> dict[str, Any]:
-    """Return the Bash summary block (`command` / `description`) with the
-    raw command run through :func:`_redact_credential_routine_text`
-    BEFORE truncation.
-
-    Mirrors :func:`tool_input_summary` for the Bash branch — same field
-    names, same truncation widths — but redacts the raw command first
-    so a token longer than the redaction boundary can't survive in the
-    truncated tail. Used only by the credential-routine carve-out
-    audit emit; other audit consumers continue to use
-    :func:`tool_input_summary` directly.
-    """
-    raw_command = str(tool_input.get("command") or "")
-    redacted_command = _redact_credential_routine_text(raw_command)
-    return {
-        "command": truncate_text(redacted_command, 240),
-        "description": truncate_text(str(tool_input.get("description") or ""), 120),
-    }
+# Schema:
+#   { "tool": "Bash",
+#     "surface": "raw_credentials_mention",
+#     "exemption": "credential_routine_admin",
+#     "command_sha256": "<64-char lowercase hex>" }
+#
+# No ``sample``, no ``summary``, no ``command``, no ``description``.
 
 
 def _emit_credential_routine_admin_exempted_audit(
@@ -2223,29 +2168,33 @@ def _emit_credential_routine_admin_exempted_audit(
     the operator retains a defense-in-depth ledger of credential-routine
     exemptions.
 
-    Codex r1 BLOCKING #1: both the ``sample`` and ``summary.command``
-    fields run through :func:`_redact_credential_routine_text` BEFORE
-    ``truncate_text``. Heredoc / here-string bodies become
-    ``<REDACTED>`` (the opener is kept for shape forensics), and every
-    ``sk-ant-o[A-Za-z0-9_-]*`` substring becomes
-    ``sk-ant-o<REDACTED>``. The token therefore never lands in the
-    audit log even when the operator delivers it via
-    ``<<< 'sk-ant-o…'`` or ``--id sk-ant-o…``.
+    Codex r1 BLOCKING #1 (r2, 2026-05-29): the audit row carries ONLY
+    the SHA-256 of the original command bytes — no ``sample``, no
+    ``summary.command``, no command text in any form. The hash gives
+    operators a forensic anchor (rehash the suspected command and grep
+    the audit log) while guaranteeing the audit log itself never
+    persists the token even if a future redactor regex would have
+    missed a new shell shape. ``tool_input`` is accepted but
+    deliberately not emitted; the parameter is retained for call-site
+    symmetry with :func:`_emit_admin_credential_read_allowed` and so
+    future schema extensions can lift forensic-safe fields from the
+    raw tool input without re-threading the call chain.
     """
-    redacted_sample = _redact_credential_routine_text(text)
+    raw_command = text or ""
+    if tool_input is not None and not raw_command:
+        # Fallback if the caller did not pre-extract text — should not
+        # happen in practice (the carve-out path always passes the raw
+        # text), but keep the hash anchored on the actual command.
+        raw_command = str(tool_input.get("command") or "")
+    command_sha256 = hashlib.sha256(
+        raw_command.encode("utf-8", errors="replace")
+    ).hexdigest()
     detail: dict[str, Any] = {
         "tool": "Bash",
         "surface": "raw_credentials_mention",
         "exemption": "credential_routine_admin",
-        "sample": truncate_text(redacted_sample, 240),
+        "command_sha256": command_sha256,
     }
-    if tool_input is not None:
-        detail["summary"] = _redacted_bash_summary(tool_input)
-    else:
-        detail["summary"] = {
-            "command": truncate_text(redacted_sample, 240),
-            "description": "",
-        }
     write_audit(
         "tool_policy_credential_routine_admin_exempted",
         agent or "unknown",
@@ -2262,6 +2211,48 @@ def _emit_credential_routine_admin_exempted_audit(
 # out then validates the suffix (everything after the prefix) for shape
 # safety.
 _ADMIN_CREDENTIAL_ROUTINE_PREFIX = "bash bridge-auth.sh claude-token add --stdin"
+
+
+def _is_admin_credential_routine_strict_agreement(agent: str) -> bool:
+    """True iff *agent* is admin AND env + roster lookups AGREE.
+
+    Codex r1 BLOCKING #2 (2026-05-29) — admin-spoof guard for the
+    credential-routine carve-out.
+
+    :func:`is_admin_agent` is OR-logic by design: an admin assertion via
+    EITHER ``BRIDGE_ADMIN_AGENT_ID`` env match OR ``SESSION-TYPE.md ==
+    admin`` is enough. That OR is correct for most admin surfaces
+    (config wrappers, roster reads, etc.) because either signal alone
+    is a high-trust assertion in that context — losing one would
+    over-deny admin diagnostics.
+
+    The credential-routine carve-out is different. It exempts a
+    sanctioned shape from the credential-substring deny, so a single
+    spoofed env var (or a stale SESSION-TYPE.md file from a previous
+    role) can silently widen the carve-out to a non-admin caller.
+    Direct repro: ``BRIDGE_ADMIN_AGENT_ID=user-1358`` exported into a
+    non-admin agent's session would have flipped
+    :func:`is_admin_agent` True and bypassed the substring deny without
+    any roster confirmation.
+
+    This stricter predicate requires BOTH:
+
+    1. ``BRIDGE_ADMIN_AGENT_ID`` is set (non-empty) AND equals *agent*
+       — env-asserted admin.
+    2. ``SESSION-TYPE.md`` for that agent's home reads
+       ``session type: admin`` — roster confirms admin.
+
+    Disagreement (env says admin, roster says otherwise; or roster
+    says admin, env unset / different agent) fails closed. The
+    existing OR predicate is preserved for non-credential surfaces;
+    only :func:`_is_admin_credential_routine` uses this stricter check.
+    """
+    admin = admin_agent_id()
+    if not admin or admin != agent:
+        return False
+    if not agent:
+        return False
+    return _admin_agent_from_session_type(agent)
 
 
 def _is_admin_credential_routine(text: str, agent: str) -> bool:
@@ -2282,9 +2273,12 @@ def _is_admin_credential_routine(text: str, agent: str) -> bool:
 
     Strict-shape gate (brief edge cases #1, #2, #3, #4):
 
-    - Caller agent role == ``admin`` (BRIDGE_ADMIN_AGENT_ID env or
-      SESSION-TYPE.md == admin); both lookups agree via
-      :func:`is_admin_agent`.
+    - Caller agent role == ``admin`` confirmed by BOTH
+      ``BRIDGE_ADMIN_AGENT_ID`` env AND ``SESSION-TYPE.md`` (see
+      :func:`_is_admin_credential_routine_strict_agreement`). This is
+      stricter than the generic :func:`is_admin_agent` predicate so a
+      single spoofed env / stale roster file cannot widen the carve-
+      out (codex r1 BLOCKING #2, 2026-05-29).
     - The (left-stripped) raw text starts with the literal prefix
       ``bash bridge-auth.sh claude-token add --stdin``. Raw-text match
       means a quote / spacing variant
@@ -2319,7 +2313,7 @@ def _is_admin_credential_routine(text: str, agent: str) -> bool:
     deny stays in force. Skipping the deny on a malformed shape would
     be a security regression — fail closed.
     """
-    if not is_admin_agent(agent):
+    if not _is_admin_credential_routine_strict_agreement(agent):
         return False
     if not text:
         return False
