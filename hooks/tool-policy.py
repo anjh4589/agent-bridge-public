@@ -2440,20 +2440,26 @@ def _strip_heredoc_and_herestring_body(text: str) -> str:
         r"\1",
         text,
     )
-    # Strip heredoc body: `... <<EOF\n<token>\nEOF[\n…]` -> `... <<EOF…`
+    # Strip heredoc body: `... <<EOF\n<token>\nEOF[\s]*$` -> `... <<EOF`
     # The terminator is the FIRST line whose contents (alone) equal
     # the delimiter — matches bash heredoc semantics and prevents a
     # multi-EOF payload from coalescing into one body. Implemented
     # with a negative look-ahead inside `.*?` that rejects any
-    # in-body line equal to the delimiter. The optional trailing
-    # newline AFTER the closing delimiter is consumed (codex r4
-    # 2026-05-29) so the operator's natural heredoc usage
-    # (`<<EOF\\ntoken\\nEOF\\n`) does not leave a bare newline that
-    # `_COMMAND_OPERATOR_RE` would treat as a separator.
+    # in-body line equal to the delimiter. After the closing
+    # delimiter we ONLY consume optional trailing WHITESPACE and
+    # require end-of-string — codex r5 2026-05-29 found that
+    # consuming ``(?:\\n|$)`` instead let a post-EOF line whose
+    # content was an allowlisted auth flag (``--activate`` /
+    # ``--enable-auto-rotate`` etc.) slide past
+    # ``_validate_auth_add_args`` because the strip ate the line
+    # separator. Anchoring to ``\\s*$`` forces the heredoc to be the
+    # last thing in the command; any post-EOF non-whitespace content
+    # leaves the regex unmatched, the body stays on the scan surface,
+    # and ``_COMMAND_OPERATOR_RE`` denies on the embedded newlines.
     text = re.sub(
         r"(<<-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2"
         r"\n((?:(?!\3\n)(?!\3$).)*?)"
-        r"\n\3(?:\n|$)",
+        r"\n\3\s*\Z",
         r"\1\3",
         text,
         flags=re.DOTALL,

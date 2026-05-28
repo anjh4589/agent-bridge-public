@@ -296,6 +296,38 @@ def main() -> int:
             "admin-1358",
             True,
         ),
+        # --- Codex r5 BLOCKING: post-EOF newline-separated content
+        # (even if it's an allowlisted auth flag) was consumed by the
+        # r4 fix's `(?:\\n|$)` terminator, so a second command line
+        # after the heredoc closer slid past `_validate_auth_add_args`.
+        # Fix: anchor the heredoc strip to `\\s*\\Z` (end-of-string +
+        # optional whitespace) so the heredoc must be the LAST thing
+        # in the command. Any post-EOF non-whitespace content leaves
+        # the body on the scan surface and the separator scan denies.
+        (
+            "r5 post-EOF --activate on new line",
+            "bash bridge-auth.sh claude-token add --stdin <<EOF\nsk-ant-o-real\nEOF\n--activate",
+            "admin-1358",
+            False,
+        ),
+        (
+            "r5 post-EOF --enable-auto-rotate on new line",
+            "bash bridge-auth.sh claude-token add --stdin <<EOF\nsk-ant-o-real\nEOF\n--enable-auto-rotate",
+            "admin-1358",
+            False,
+        ),
+        (
+            "r5 post-EOF --token-file on new line",
+            "bash bridge-auth.sh claude-token add --stdin <<EOF\nsk-ant-o-real\nEOF\n--token-file /tmp/leak",
+            "admin-1358",
+            False,
+        ),
+        (
+            "r5 trailing whitespace only after EOF (legit)",
+            "bash bridge-auth.sh claude-token add --stdin <<EOF\ntoken\nEOF   \n",
+            "admin-1358",
+            True,
+        ),
     ]
 
     failures: list[str] = []

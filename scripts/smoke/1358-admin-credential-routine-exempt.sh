@@ -337,6 +337,33 @@ main() {
       "T9-r3 leakage: trailing-argv shape emitted exemption audit (before=${before_t9_count} after=${after_t9_count})"
   fi
 
+  # T10-r5 — Codex r5 BLOCKING post-EOF newline-separated content
+  # sealed at the PreToolUse hook layer. A second command line after
+  # the heredoc closer (e.g. `--activate` on its own line) must NOT
+  # cause the carve-out to match. Verify the substring deny bites
+  # (carries `sk-ant-o…` in the body) AND the exemption audit count
+  # does not increment past these shapes.
+  local before_t10_count
+  before_t10_count="$(count_audit_rows admin-1358 "$action")"
+  assert_hook_verdict \
+    "T10-r5 post-EOF --activate on new line" \
+    admin-1358 \
+    "$(printf 'bash bridge-auth.sh claude-token add --stdin <<EOF\nsk-ant-o-real\nEOF\n--activate')" \
+    "DENY"
+  assert_hook_verdict \
+    "T10-r5 post-EOF --enable-auto-rotate on new line" \
+    admin-1358 \
+    "$(printf 'bash bridge-auth.sh claude-token add --stdin <<EOF\nsk-ant-o-real\nEOF\n--enable-auto-rotate')" \
+    "DENY"
+  local after_t10_count
+  after_t10_count="$(count_audit_rows admin-1358 "$action")"
+  if (( after_t10_count == before_t10_count )); then
+    smoke_log "ok: T10-r5 post-EOF shapes did NOT emit exemption audit row (before=${before_t10_count} after=${after_t10_count})"
+  else
+    smoke_fail \
+      "T10-r5 leakage: post-EOF shape emitted exemption audit (before=${before_t10_count} after=${after_t10_count})"
+  fi
+
   # T8 — argv slug carrying the credential prefix (operator-id-style
   # smuggling) must also be redacted from the audit log.
   local before_t8
