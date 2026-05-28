@@ -2146,6 +2146,44 @@ def _emit_admin_bridge_verb_denied_shape_audit(
 # No ``sample``, no ``summary``, no ``command``, no ``description``.
 
 
+def _credential_routine_command_sha256(text: str) -> str:
+    """Return the SHA-256 hex digest of *text* as the audit-row anchor.
+
+    Used by both the exemption-allowed audit row and the deny-audit
+    summary scrub (codex r1 BLOCKING #1 r3, 2026-05-29) so a single
+    helper guarantees both surfaces compute the same forensic anchor
+    on the same input bytes. UTF-8 encoded with `errors="replace"` so
+    a stray invalid byte cannot raise inside an audit-emit path.
+    """
+    return hashlib.sha256(
+        (text or "").encode("utf-8", errors="replace")
+    ).hexdigest()
+
+
+def _credential_routine_hash_only_summary(text: str) -> dict[str, Any]:
+    """Return a hash-only summary block for the deny-audit `detail.summary`.
+
+    Codex r1 BLOCKING #1 r3 (2026-05-29): when a Bash command matches
+    the sanctioned credential-routine shape but is denied downstream
+    (e.g. `--token-file ~/.claude/.credentials.json` triggers the
+    credential-path argv gate), the generic `agent_tool_denied` row
+    would otherwise carry the raw command in `detail.summary.command`
+    via :func:`tool_input_summary`. The audit log then persists the
+    operator's OAuth token even though the exemption row above was
+    hash-only. This summary substitutes the same `command_sha256`
+    anchor; the raw command text never lands in the deny row.
+
+    Schema mirrors the Bash branch of :func:`tool_input_summary`
+    (same field name `command_sha256` instead of `command`) so audit
+    consumers can detect the hash-only form. `description` is
+    deliberately omitted — the Bash `description` field is operator-
+    authored prose and could itself carry token contents.
+    """
+    return {
+        "command_sha256": _credential_routine_command_sha256(text),
+    }
+
+
 def _emit_credential_routine_admin_exempted_audit(
     agent: str,
     *,
@@ -2186,14 +2224,11 @@ def _emit_credential_routine_admin_exempted_audit(
         # happen in practice (the carve-out path always passes the raw
         # text), but keep the hash anchored on the actual command.
         raw_command = str(tool_input.get("command") or "")
-    command_sha256 = hashlib.sha256(
-        raw_command.encode("utf-8", errors="replace")
-    ).hexdigest()
     detail: dict[str, Any] = {
         "tool": "Bash",
         "surface": "raw_credentials_mention",
         "exemption": "credential_routine_admin",
-        "command_sha256": command_sha256,
+        "command_sha256": _credential_routine_command_sha256(raw_command),
     }
     write_audit(
         "tool_policy_credential_routine_admin_exempted",
@@ -3078,6 +3113,14 @@ def _write_system_config_audit_row(
     misrepresent the audit chain (codex r1 #341 CP3). Hook-side
     actor_source is always `agent-direct` — the hook fires before any
     caller-source promotion that the wrapper would otherwise apply.
+
+    Codex r1 BLOCKING #1 r3 (#1358, 2026-05-29): if the Bash command
+    matched the sanctioned credential-routine shape, substitute the
+    raw `operation` (which would otherwise carry the token) with the
+    `command_sha256` anchor. Belt-and-suspenders for the rare case
+    where a sanctioned-shape command also trips the SYSTEM_CONFIG or
+    ROSTER_LOCAL deny — `agent_tool_denied` already gets the same
+    scrub upstream, but this audit row is independent.
     """
     if target_path is None:
         path_str = ""
@@ -3086,7 +3129,13 @@ def _write_system_config_audit_row(
         path_str = str(target_path)
         before = _path_sha256(target_path)
     if tool_name == "Bash":
-        operation = truncate_text(str(tool_input.get("command") or ""), 240)
+        bash_command = str(tool_input.get("command") or "")
+        if _is_admin_credential_routine(bash_command, agent):
+            operation = (
+                f"command_sha256={_credential_routine_command_sha256(bash_command)}"
+            )
+        else:
+            operation = truncate_text(bash_command, 240)
     else:
         operation = json.dumps(
             {
@@ -3206,6 +3255,24 @@ def handle_pretool(payload: dict[str, Any], agent: str) -> int:
 
     if reason:
         detail["reason"] = reason
+        # Codex r1 BLOCKING #1 r3 (2026-05-29): if the Bash command was
+        # a sanctioned credential routine, the exemption row above was
+        # hash-only, but a downstream deny (e.g. `--token-file
+        # ~/.claude/.credentials.json` tripping the credential-path
+        # argv gate) would otherwise write the raw command into
+        # `detail.summary.command` via :func:`tool_input_summary`.
+        # Substitute the hash-only summary so the audit log NEVER
+        # persists the OAuth token, regardless of which deny gate the
+        # carve-out shape ultimately tripped. The substitution is
+        # gated on the same predicate that emits the exemption row
+        # (`_is_admin_credential_routine`), so non-sanctioned shapes
+        # keep their existing forensic detail.
+        if tool_name == "Bash":
+            bash_command = str(tool_input.get("command") or "")
+            if _is_admin_credential_routine(bash_command, agent):
+                detail["summary"] = _credential_routine_hash_only_summary(
+                    bash_command
+                )
         write_audit("agent_tool_denied", agent or "unknown", detail)
         # Both the generic system-config deny and the more-specific
         # roster-local deny (codex r1 #341 CP2) are protected-path

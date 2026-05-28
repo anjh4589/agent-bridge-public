@@ -483,6 +483,81 @@ main() {
   assert_audit_row_added \
     "T12 audit emit" admin-1358 "$action" "$before_t12"
 
+  # T13 — Codex r1 BLOCKING #1 r3 (2026-05-29) sealed: sanctioned
+  # carve-out shape that ALSO carries a credential-path argv flag
+  # (`--token-file ~/.claude/.credentials.json`). The shape gate
+  # accepts it (allowed flag + safe path), so the exemption row is
+  # emitted (hash-only). The downstream credential-path argv gate
+  # then DENIES the command. Before this fix, the `agent_tool_denied`
+  # row carried the raw command via `detail.summary.command`, leaking
+  # the heredoc-body OAuth token into the audit log even though the
+  # exemption row above was hash-only. Verify:
+  #   (a) the hook returns DENY;
+  #   (b) the exemption row IS still emitted (the carve-out shape was
+  #       recognised);
+  #   (c) NO canary substring (the token body / argv slug) appears in
+  #       ANY audit row — not just the exemption row;
+  #   (d) the deny row's `detail.summary` is the hash-only form
+  #       (`command_sha256`, no `command` / `description` field).
+  local before_t13
+  before_t13="$(count_audit_rows admin-1358 "$action")"
+  local t13_canary='sk-ant-o-leak-canary-r3-fc52d'
+  local credential_path="$BRIDGE_AGENT_HOME_ROOT/admin-1358/leak-target/.claude/.credentials.json"
+  mkdir -p "$(dirname "$credential_path")"
+  : >"$credential_path"
+  # Point `claude_credential_paths()` at the smoke's fake credential
+  # file so the credential-path argv gate trips on our T13 token-file
+  # argument. The override flows into the Python hook via the env
+  # because `run_pretool_hook` inherits the parent shell env (only
+  # BRIDGE_AGENT_ID + BRIDGE_ADMIN_AGENT_ID are explicitly re-set).
+  export BRIDGE_CLAUDE_TOKEN_REGISTRY="$credential_path"
+  assert_hook_verdict \
+    "T13 sanctioned shape + --token-file credential path (downstream deny)" \
+    admin-1358 \
+    "bash bridge-auth.sh claude-token add --stdin --token-file ${credential_path} <<< '${t13_canary}'" \
+    "DENY" \
+    "admin-1358"
+  unset BRIDGE_CLAUDE_TOKEN_REGISTRY
+  # Exemption row emitted (proves the carve-out fired and the deny is
+  # the credential-path gate, NOT the substring gate).
+  assert_audit_row_added \
+    "T13 exemption emitted before downstream deny" admin-1358 "$action" "$before_t13"
+  # Canary substring must not survive ANYWHERE in the audit log.
+  if grep -q "leak-canary-r3-fc52d" "$audit"; then
+    smoke_fail \
+      "T13 token leakage: '${t13_canary}' appears in audit log after downstream deny: $(grep 'leak-canary-r3' "$audit")"
+  else
+    smoke_log "ok: T13 hash-only deny — '${t13_canary}' NOT in audit log"
+  fi
+  # The deny row (last `agent_tool_denied` for admin-1358) must carry
+  # the hash-only summary, not raw `command` / `description`.
+  local last_deny_row
+  last_deny_row="$(grep '"action": "agent_tool_denied"' "$audit" | grep '"target": "admin-1358"' | tail -1)"
+  if [[ -z "$last_deny_row" ]]; then
+    smoke_fail "T13: cannot locate last agent_tool_denied row for admin-1358"
+  fi
+  if printf '%s' "$last_deny_row" | grep -Eq '"command_sha256": "[0-9a-f]{64}"'; then
+    smoke_log "ok: T13 deny summary — command_sha256 present and 64-char hex"
+  else
+    smoke_fail "T13 deny summary: command_sha256 missing or wrong format — row=${last_deny_row}"
+  fi
+  # The deny row's summary must NOT carry raw command / description.
+  # The summary is a JSON object; check that its `command` key is
+  # absent. (The outer detail may carry other `command` keys via
+  # nested structures, so grep for the precise `"command":` shape
+  # inside summary by checking that the substring `"command":` does
+  # not appear in the row.)
+  if printf '%s' "$last_deny_row" | grep -q '"command":'; then
+    smoke_fail "T13 deny summary: raw 'command' field present in deny row — row=${last_deny_row}"
+  else
+    smoke_log "ok: T13 deny summary — no raw 'command' field in agent_tool_denied row"
+  fi
+  if printf '%s' "$last_deny_row" | grep -q '"description":'; then
+    smoke_fail "T13 deny summary: raw 'description' field present in deny row — row=${last_deny_row}"
+  else
+    smoke_log "ok: T13 deny summary — no raw 'description' field in agent_tool_denied row"
+  fi
+
   smoke_log "passed"
 }
 
