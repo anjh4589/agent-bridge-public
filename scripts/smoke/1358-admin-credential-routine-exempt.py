@@ -278,6 +278,24 @@ def main() -> int:
             "admin-1358",
             True,
         ),
+        # --- Codex r4 finding (legitimate operator UX): a heredoc with
+        # the normal trailing newline AFTER the closing delimiter was
+        # being denied because the strip helper anchored on `(?=\n|$)`
+        # and left the trailing `\n` for `_COMMAND_OPERATOR_RE` to flag.
+        # Fix: the strip now consumes the optional trailing `\n` as
+        # part of the heredoc envelope.
+        (
+            "r4 heredoc with normal trailing newline (legit operator)",
+            "bash bridge-auth.sh claude-token add --stdin <<EOF\nsk-ant-o-real\nEOF\n",
+            "admin-1358",
+            True,
+        ),
+        (
+            "r4 heredoc no trailing newline (legit operator)",
+            "bash bridge-auth.sh claude-token add --stdin <<EOF\nsk-ant-o-real\nEOF",
+            "admin-1358",
+            True,
+        ),
     ]
 
     failures: list[str] = []

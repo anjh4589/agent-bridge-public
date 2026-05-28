@@ -2440,16 +2440,20 @@ def _strip_heredoc_and_herestring_body(text: str) -> str:
         r"\1",
         text,
     )
-    # Strip heredoc body: `... <<EOF\n<token>\nEOF\n…` -> `... <<EOF\n…`
+    # Strip heredoc body: `... <<EOF\n<token>\nEOF[\n…]` -> `... <<EOF…`
     # The terminator is the FIRST line whose contents (alone) equal
     # the delimiter — matches bash heredoc semantics and prevents a
     # multi-EOF payload from coalescing into one body. Implemented
     # with a negative look-ahead inside `.*?` that rejects any
-    # in-body line equal to the delimiter.
+    # in-body line equal to the delimiter. The optional trailing
+    # newline AFTER the closing delimiter is consumed (codex r4
+    # 2026-05-29) so the operator's natural heredoc usage
+    # (`<<EOF\\ntoken\\nEOF\\n`) does not leave a bare newline that
+    # `_COMMAND_OPERATOR_RE` would treat as a separator.
     text = re.sub(
         r"(<<-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2"
         r"\n((?:(?!\3\n)(?!\3$).)*?)"
-        r"\n\3(?=\n|$)",
+        r"\n\3(?:\n|$)",
         r"\1\3",
         text,
         flags=re.DOTALL,
