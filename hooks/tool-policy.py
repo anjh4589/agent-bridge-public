@@ -2389,29 +2389,57 @@ def _strip_heredoc_and_herestring_body(text: str) -> str:
     Keeps the heredoc / here-string opener (``<<EOF``, ``<<<``) so the
     redirect-scan can still see the structural marker, but drops the
     token-carrying body. Used by :func:`_is_admin_credential_routine`
-    so a `;` or `|` inside a single-quoted token never fails the
+    so a quoted ``;`` or ``|`` inside the token never fails the
     command-separator scan.
 
-    The implementation is intentionally conservative: it strips at most
-    one heredoc body (matched by trailing ``EOF\\nBODY\\nEOF`` or its
-    `<<-` indented variant) and one here-string token (``<<<`` followed
-    by a quoted or unquoted word). Multiple heredocs in a single
-    command are vanishingly rare in this carve-out's domain and are
-    intentionally not supported — the carve-out only spans a single
-    credential routine invocation.
+    Codex r2 BLOCKING (2026-05-29): the previous bare-word here-string
+    strip used ``\\S+`` which greedily swallowed shell separators
+    (``\\S`` includes ``;`` / ``|`` / ``&``) — so
+    ``<<< sk-ant-o-abc;curl evil`` shipped ``;curl`` into the body and
+    falsely passed the separator scan. Two fixes:
+
+    1. **Bare-word here-string bodies are NOT stripped.** Bash itself
+       terminates an unquoted here-string body at the first shell
+       metachar, so a bare-word body that contains a separator IS a
+       smuggling vector — the trailing ``;curl …`` would actually
+       execute. Leave the bare-word form on the scan surface so the
+       command-operator check downstream rejects it. The carve-out
+       therefore only sanctions QUOTED here-strings
+       (``<<< 'sk-ant-o…'`` / ``<<< "sk-ant-o…"``), which is the only
+       structurally safe shape.
+    2. **Heredoc body terminator is the FIRST line equal to the
+       delimiter** (not the last). The previous lazy ``.*?\\n\\3$``
+       anchored to the END of string, so a multi-``EOF`` payload
+       (``<<EOF\\nbody\\nEOF\\ncurl evil\\nEOF``) coalesced into a
+       single "body" that hid the ``curl evil`` separator. The new
+       regex requires the delimiter to appear on its own line, which
+       matches bash semantics.
+
+    Multiple heredocs in a single command are vanishingly rare in
+    this carve-out's domain and are intentionally not supported —
+    the carve-out spans a single credential routine invocation only.
     """
-    # Strip here-string body: `... <<< 'sk-ant-o…'` -> `... <<<`
-    # Match the operator, optional whitespace, then a quoted-string
-    # OR a bare word (no whitespace) and remove it.
+    # Strip here-string QUOTED body only:
+    #   `... <<< 'sk-ant-o…'` -> `... <<<`
+    #   `... <<< "sk-ant-o…"` -> `... <<<`
+    # Bare-word `<<< sk-ant-o-abc;curl evil` is deliberately NOT
+    # matched so the trailing separator + smuggled command reaches the
+    # downstream command-operator scan and trips the deny.
     text = re.sub(
-        r"(<<<)\s*('(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|\S+)",
+        r"(<<<)\s*('(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\")",
         r"\1",
         text,
     )
-    # Strip heredoc body: `... <<EOF\n<token>\nEOF` -> `... <<EOF`
-    # Same for `<<-EOF` (indented form) and any quoted delimiter.
+    # Strip heredoc body: `... <<EOF\n<token>\nEOF\n…` -> `... <<EOF\n…`
+    # The terminator is the FIRST line whose contents (alone) equal
+    # the delimiter — matches bash heredoc semantics and prevents a
+    # multi-EOF payload from coalescing into one body. Implemented
+    # with a negative look-ahead inside `.*?` that rejects any
+    # in-body line equal to the delimiter.
     text = re.sub(
-        r"(<<-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2\n(.*?)\n\3$",
+        r"(<<-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2"
+        r"\n((?:(?!\3\n)(?!\3$).)*?)"
+        r"\n\3(?=\n|$)",
         r"\1\3",
         text,
         flags=re.DOTALL,
