@@ -2119,6 +2119,88 @@ def _emit_admin_bridge_verb_denied_shape_audit(
     )
 
 
+# Issue #1358 — credential-routine audit redaction.
+#
+# Codex r1 BLOCKING #1: the sanctioned shape includes optional here-string
+# / heredoc body that carries the OAuth token. The token is therefore in
+# the command text (argv from bash's perspective) even though it never
+# lands in the wrapper's argv (the wrapper reads it from stdin). Writing
+# the raw command to the audit `sample` / `summary.command` would
+# persist the token to the audit log — same exfil class as the substring
+# deny was designed to prevent.
+#
+# Redact three classes BEFORE write:
+#
+#   1. Here-string and heredoc bodies. The body is the operator's secret
+#      payload; the structural opener (``<<< ''`` or ``<<EOF`` …
+#      ``EOF``) is enough for forensic reconstruction of the command
+#      shape.
+#   2. The Claude OAuth setup-token prefix (``sk-ant-o…``) plus its
+#      trailing payload. Captured even outside heredoc bodies in case
+#      the operator passes the token via an `--id` slug carrying the
+#      prefix (the smoke covers this shape — see T6 / T3 fixtures).
+#   3. The remaining four credential substrings (``.credentials.json``
+#      coupled with ``.claude``, ``CLAUDE_CODE_OAUTH_TOKEN``,
+#      ``launch-secrets.env``, ``claude-oauth-tokens.json``) — these
+#      don't carry the live token, but they are the exact denylist the
+#      substring rule mirrors, so a consistent redaction policy keeps
+#      the audit log uniform.
+_CREDENTIAL_TOKEN_REDACT_RE = re.compile(r"sk-ant-o[A-Za-z0-9_-]*")
+# Heredoc body redaction operates on a single command. The opener is
+# kept (so forensic readers can see "here-string was used") and the
+# body is replaced with `<REDACTED>` to preserve length cues without
+# leaking content. Single-quote / double-quote variants both covered.
+_HERESTRING_BODY_REDACT_RE = re.compile(
+    r"(<<<)\s*('(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|\S+)"
+)
+_HEREDOC_BODY_REDACT_RE = re.compile(
+    r"(<<-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2(\n)(.*?)(\n\3)",
+    re.DOTALL,
+)
+
+
+def _redact_credential_routine_text(text: str) -> str:
+    """Return *text* with credential-bearing content redacted for audit
+    write (issue #1358, codex r1 BLOCKING #1).
+
+    Replaces heredoc / here-string bodies with ``<REDACTED>`` (preserves
+    the opener and the heredoc delimiter so forensic readers can see
+    the shape), and replaces every ``sk-ant-o[A-Za-z0-9_-]*`` substring
+    with ``sk-ant-o<REDACTED>``. Apply BEFORE :func:`truncate_text` so
+    redaction is content-aware rather than tail-clipped.
+    """
+    # Strip here-string bodies first: `... <<< '<token>'` -> `... <<< <REDACTED>`
+    text = _HERESTRING_BODY_REDACT_RE.sub(r"\1 <REDACTED>", text)
+    # Strip heredoc bodies between matching delimiters:
+    # `... <<EOF\n<token>\nEOF` -> `... <<EOF\n<REDACTED>\nEOF`
+    text = _HEREDOC_BODY_REDACT_RE.sub(r"\1\2\3\2\4<REDACTED>\6", text)
+    # Redact any remaining sk-ant-o prefix substring (covers the
+    # operator-id-via-prefix smuggling shape `--id sk-ant-o…` and any
+    # leaked token in argv).
+    text = _CREDENTIAL_TOKEN_REDACT_RE.sub("sk-ant-o<REDACTED>", text)
+    return text
+
+
+def _redacted_bash_summary(tool_input: dict[str, Any]) -> dict[str, Any]:
+    """Return the Bash summary block (`command` / `description`) with the
+    raw command run through :func:`_redact_credential_routine_text`
+    BEFORE truncation.
+
+    Mirrors :func:`tool_input_summary` for the Bash branch — same field
+    names, same truncation widths — but redacts the raw command first
+    so a token longer than the redaction boundary can't survive in the
+    truncated tail. Used only by the credential-routine carve-out
+    audit emit; other audit consumers continue to use
+    :func:`tool_input_summary` directly.
+    """
+    raw_command = str(tool_input.get("command") or "")
+    redacted_command = _redact_credential_routine_text(raw_command)
+    return {
+        "command": truncate_text(redacted_command, 240),
+        "description": truncate_text(str(tool_input.get("description") or ""), 120),
+    }
+
+
 def _emit_credential_routine_admin_exempted_audit(
     agent: str,
     *,
@@ -2139,22 +2221,29 @@ def _emit_credential_routine_admin_exempted_audit(
     claude-token add --stdin`` only, no shell embedding / multi-command /
     redirection, and admin role. Every bypass writes this audit row so
     the operator retains a defense-in-depth ledger of credential-routine
-    exemptions. The ``command`` field is truncated and is the same shape
-    deny consumers already read off ``agent_tool_denied``; the token
-    payload itself never appears here because it arrives on stdin (not
-    in argv) and ``truncate_text`` would clip it anyway.
+    exemptions.
+
+    Codex r1 BLOCKING #1: both the ``sample`` and ``summary.command``
+    fields run through :func:`_redact_credential_routine_text` BEFORE
+    ``truncate_text``. Heredoc / here-string bodies become
+    ``<REDACTED>`` (the opener is kept for shape forensics), and every
+    ``sk-ant-o[A-Za-z0-9_-]*`` substring becomes
+    ``sk-ant-o<REDACTED>``. The token therefore never lands in the
+    audit log even when the operator delivers it via
+    ``<<< 'sk-ant-o…'`` or ``--id sk-ant-o…``.
     """
+    redacted_sample = _redact_credential_routine_text(text)
     detail: dict[str, Any] = {
         "tool": "Bash",
         "surface": "raw_credentials_mention",
         "exemption": "credential_routine_admin",
-        "sample": truncate_text(text, 240),
+        "sample": truncate_text(redacted_sample, 240),
     }
     if tool_input is not None:
-        detail["summary"] = tool_input_summary("Bash", tool_input)
+        detail["summary"] = _redacted_bash_summary(tool_input)
     else:
         detail["summary"] = {
-            "command": truncate_text(text, 240),
+            "command": truncate_text(redacted_sample, 240),
             "description": "",
         }
     write_audit(

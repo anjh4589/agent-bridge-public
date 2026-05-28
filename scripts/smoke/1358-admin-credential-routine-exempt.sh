@@ -230,18 +230,68 @@ main() {
     "T6 audit emit" admin-1358 "$action" "$before_t6"
 
   # T6 teeth — the audit row's sample / summary must NOT carry the
-  # raw token. Because the strict shape blocks stdin-piped token text
-  # from ever reaching argv, the sample only carries the command
-  # surface (slug substring `pool-sk-ant-o-fake` is the closest
-  # approximation we can land in argv without a real piped stdin).
-  # We do verify the audit row exists with the expected action +
-  # the expected `exemption: credential_routine_admin` discriminator.
+  # raw token. Codex r1 BLOCKING #1 (2026-05-29): without redaction,
+  # the sanctioned shape's here-string body / argv slug carrying
+  # `sk-ant-o…` lands in the audit log verbatim. Verify:
+  #   (a) the exemption discriminator is present (so consumers can
+  #       grep this row);
+  #   (b) neither the here-string body substring nor the bare
+  #       `sk-ant-o…` slug payload appears in any audit row.
   local audit
   audit="$(audit_log_path)"
   if grep -q '"exemption": "credential_routine_admin"' "$audit"; then
     smoke_log "ok: T6 audit carries exemption discriminator"
   else
     smoke_fail "T6 audit: missing exemption discriminator field"
+  fi
+
+  # T7 — Codex r1 BLOCKING #1 regression: invoke the sanctioned shape
+  # with a here-string body that the redact helper MUST scrub, then
+  # verify no token substring survives in the audit log.
+  local before_t7
+  before_t7="$(count_audit_rows admin-1358 "$action")"
+  local token='sk-ant-o-leak-canary-9b3a1d'
+  assert_hook_verdict \
+    "T7 audit redaction — here-string body" \
+    admin-1358 \
+    "bash bridge-auth.sh claude-token add --stdin --id pool-a <<< '${token}'" \
+    "ALLOW"
+  assert_audit_row_added \
+    "T7 audit emit" admin-1358 "$action" "$before_t7"
+  if grep -q "leak-canary-9b3a1d" "$audit"; then
+    smoke_fail \
+      "T7 token leakage: here-string body 'leak-canary-9b3a1d' appears in audit log: $(grep 'leak-canary' "$audit")"
+  else
+    smoke_log "ok: T7 audit redaction — here-string body 'leak-canary-9b3a1d' NOT in audit log"
+  fi
+  if grep -q '<<< <REDACTED>' "$audit"; then
+    smoke_log "ok: T7 audit row contains '<<< <REDACTED>' marker"
+  else
+    smoke_fail "T7 audit redaction: expected '<<< <REDACTED>' marker absent — $(tail -1 "$audit")"
+  fi
+
+  # T8 — argv slug carrying the credential prefix (operator-id-style
+  # smuggling) must also be redacted from the audit log.
+  local before_t8
+  before_t8="$(count_audit_rows admin-1358 "$action")"
+  local prefix_token='sk-ant-o-argv-canary-7e2c4f'
+  assert_hook_verdict \
+    "T8 audit redaction — sk-ant-o argv slug" \
+    admin-1358 \
+    "bash bridge-auth.sh claude-token add --stdin --id ${prefix_token}" \
+    "ALLOW"
+  assert_audit_row_added \
+    "T8 audit emit" admin-1358 "$action" "$before_t8"
+  if grep -q "argv-canary-7e2c4f" "$audit"; then
+    smoke_fail \
+      "T8 token leakage: sk-ant-o argv slug 'argv-canary-7e2c4f' appears in audit log: $(grep 'argv-canary' "$audit")"
+  else
+    smoke_log "ok: T8 audit redaction — argv 'argv-canary-7e2c4f' NOT in audit log"
+  fi
+  if grep -q "sk-ant-o<REDACTED>" "$audit"; then
+    smoke_log "ok: T8 audit row contains 'sk-ant-o<REDACTED>' marker"
+  else
+    smoke_fail "T8 audit redaction: expected 'sk-ant-o<REDACTED>' marker absent — $(tail -1 "$audit")"
   fi
 
   smoke_log "passed"

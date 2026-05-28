@@ -220,6 +220,49 @@ def main() -> int:
         else:
             print(f"  PASS  [{label}]")
 
+    # Codex r1 BLOCKING #1 (2026-05-29) — redact helper unit cases.
+    # The carve-out widens the credential-substring deny, so the audit
+    # row could otherwise leak token contents from here-string bodies
+    # or `sk-ant-o…` argv slugs. Verify `_redact_credential_routine_text`
+    # scrubs the four classes.
+    redact = module._redact_credential_routine_text
+    redact_cases: list[tuple[str, str, str]] = [
+        # (label, input, must-not-contain canary substring)
+        (
+            "redact here-string single-quoted body",
+            "bash bridge-auth.sh claude-token add --stdin --id pool-a <<< 'sk-ant-o-canary-A'",
+            "canary-A",
+        ),
+        (
+            "redact here-string double-quoted body",
+            'bash bridge-auth.sh claude-token add --stdin --id pool-a <<< "sk-ant-o-canary-B"',
+            "canary-B",
+        ),
+        (
+            "redact here-string bare-word body",
+            "bash bridge-auth.sh claude-token add --stdin --id pool-a <<< sk-ant-o-canary-C",
+            "canary-C",
+        ),
+        (
+            "redact heredoc body",
+            "bash bridge-auth.sh claude-token add --stdin --id pool-a <<EOF\nsk-ant-o-canary-D\nEOF",
+            "canary-D",
+        ),
+        (
+            "redact sk-ant-o argv slug",
+            "bash bridge-auth.sh claude-token add --stdin --id sk-ant-o-canary-E",
+            "canary-E",
+        ),
+    ]
+    for label, text, canary in redact_cases:
+        out = redact(text)
+        if canary in out:
+            failures.append(
+                f"  FAIL  [redact:{label}] token canary {canary!r} survived: {out!r}"
+            )
+        else:
+            print(f"  PASS  [redact:{label}] canary {canary!r} scrubbed")
+
     # T6 teeth — remove admin role from the env / SESSION-TYPE.md and
     # re-check that an otherwise sanctioned shape stops matching. The
     # brief specifies this as the regression guard: "admin role 분기 제거
@@ -245,7 +288,7 @@ def main() -> int:
         return 1
     print(
         f"\n[smoke:1358-admin-credential-routine-exempt] "
-        f"all {len(cases) + 1} unit cases passed"
+        f"all {len(cases) + len(redact_cases) + 1} unit cases passed"
     )
     return 0
 
