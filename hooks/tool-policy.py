@@ -2359,25 +2359,35 @@ def _is_admin_credential_routine(text: str, agent: str) -> bool:
     # bare-`>` check that excludes the heredoc body opener context.
     if _scan_has_output_redirect(scan):
         return False
-    # Validate the argv portion (after the prefix, before any heredoc
-    # body opener) against the existing auth-add allowlist. shlex-
-    # tokenise the argv-only slice so flag validation reuses the
-    # existing helper. Safe `2>/dev/null` / `2>&1` / `&>/dev/null`
-    # forms are pre-stripped because they are not auth flags but the
-    # operator legitimately suffixes them to silence stderr.
-    argv_slice = _admin_routine_argv_after_prefix(stripped, after_prefix)
-    if argv_slice is None:
+    # Validate the argv portion (after the prefix) against the existing
+    # auth-add allowlist. Codex r3 BLOCKING (2026-05-29): the previous
+    # check cut argv at the FIRST heredoc/here-string opener, so a
+    # trailing `<<< 'token' --exec evil` shape was allowed because
+    # `--exec evil` slid past `_validate_auth_add_args`. Fix: strip the
+    # heredoc/here-string body+opener+delimiter from the body-stripped
+    # scan surface, then validate the remaining whitespace-separated
+    # argv against the allowlist. Both pre-body and post-body flags
+    # flow through `_validate_auth_add_args`, so a trailing `--exec
+    # evil` after the here-string now denies.
+    scan_stripped = scan.lstrip()
+    if not scan_stripped.startswith(_ADMIN_CREDENTIAL_ROUTINE_PREFIX):
+        # The body strip shouldn't move the prefix, but if a future
+        # heredoc-redaction edit accidentally clips the prefix we
+        # fail closed.
         return False
-    argv_slice = _SAFE_REDIRECT_RE.sub(" ", argv_slice)
+    scan_after_prefix = scan_stripped[len(_ADMIN_CREDENTIAL_ROUTINE_PREFIX):]
+    suffix_argv = _admin_routine_argv_suffix(scan_after_prefix)
+    if suffix_argv is None:
+        return False
+    suffix_argv = _SAFE_REDIRECT_RE.sub(" ", suffix_argv)
     try:
-        tokens = shlex.split(argv_slice, posix=True, comments=False)
+        tokens = shlex.split(suffix_argv, posix=True, comments=False)
     except ValueError:
         return False
     # `_validate_auth_add_args` validates the flags after `add --stdin`.
-    # The argv_slice contains the suffix flags (no leading `bash
-    # bridge-auth.sh claude-token add --stdin`). `--stdin` itself is
-    # already consumed by the prefix; the remaining tokens are the
-    # post-`--stdin` flags.
+    # The suffix_argv contains every non-heredoc/non-here-string flag
+    # after `bash bridge-auth.sh claude-token add --stdin`. `--stdin`
+    # itself was already consumed by the prefix.
     if not _validate_auth_add_args(tokens):
         return False
     return True
@@ -2467,28 +2477,51 @@ def _scan_has_output_redirect(scan: str) -> bool:
     return "<" in sanitized or ">" in sanitized
 
 
-def _admin_routine_argv_after_prefix(stripped: str, after_prefix: str) -> str | None:
-    """Return the argv-only slice between the literal prefix and the
-    heredoc/here-string body opener (or end of command).
+def _admin_routine_argv_suffix(after_prefix: str) -> str | None:
+    """Return the suffix argv with any heredoc/here-string envelope
+    (opener + body placeholder + delimiter) fully removed.
+
+    Codex r3 BLOCKING (2026-05-29): the previous helper cut argv at
+    the FIRST heredoc/here-string opener, so trailing argv flags after
+    the body slipped past `_validate_auth_add_args`. This helper now
+    strips the entire heredoc/here-string envelope so the residue —
+    whatever flags appear BEFORE and AFTER the body — gets validated
+    together by the existing allowlist.
+
+    Caller passes the post-prefix slice of the BODY-STRIPPED scan
+    surface (the one produced by
+    :func:`_strip_heredoc_and_herestring_body`), NOT the raw text.
+    That way:
+
+    - Quoted here-string ``<<< 'body'`` / ``<<< "body"`` already has
+      its body stripped, leaving ``<<<`` on the scan; we drop the
+      operator.
+    - Bare-word here-string ``<<< body`` is NOT stripped by the body
+      strip (deliberately — bash terminates the body at shell
+      metachars, so a smuggled separator would have already failed
+      the separator scan upstream). It still appears on the scan
+      surface and the caller's separator scan rejected it.
+    - Heredoc ``<<EOF\\nbody\\nEOF`` has its body+closer stripped by
+      the body-strip step (substitution `\\1\\3` leaves just
+      ``<<EOF`` on the scan); we drop the opener+delimiter.
 
     Returns None on malformed shape (no whitespace after prefix when
-    the suffix is non-empty and not a heredoc opener).
+    the suffix is non-empty and not a heredoc/here-string opener).
     """
     if not after_prefix:
         return ""
     # If the first non-prefix char is a heredoc/here-string opener,
-    # no argv flags follow.
-    if after_prefix[0] == "<":
-        return ""
-    # First char must be whitespace.
-    if after_prefix[0] not in (" ", "\t"):
+    # the operator opted out of any pre-body flag — that's allowed.
+    # Otherwise the first char must be whitespace.
+    if after_prefix[0] != "<" and after_prefix[0] not in (" ", "\t"):
         return None
-    # Find the first heredoc/here-string opener and cut argv there.
-    # Match `<<<` or `<<` (with optional `-`) as a token boundary.
-    m = re.search(r"\s<<-?<?(?:\s|$|[A-Za-z_'\"])", after_prefix)
-    if m:
-        return after_prefix[: m.start()].strip()
-    return after_prefix.strip()
+    # Drop quoted here-string operator (body already removed by the
+    # body-strip pass).
+    text = re.sub(r"<<<", " ", after_prefix)
+    # Drop heredoc opener+delimiter (body+closer already removed by
+    # the body-strip pass). Match `<<EOF`, `<<-EOF` variants.
+    text = re.sub(r"<<-?[A-Za-z_][A-Za-z0-9_]*", " ", text)
+    return text.strip()
 
 
 def _admin_bridge_verb_check(

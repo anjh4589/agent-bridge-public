@@ -311,6 +311,32 @@ main() {
       "T7-r2 leakage: smuggle shape emitted exemption audit (before=${before_smuggle_count} after=${after_smuggle_count})"
   fi
 
+  # T9-r3 — Codex r3 BLOCKING trailing-argv-injection sealed at the
+  # PreToolUse hook layer. The substring deny would bite each shape
+  # because `sk-ant-o` is in the here-string body, but the carve-out
+  # MUST reject them at the shape gate so the exemption audit row is
+  # NEVER emitted for a trailing-argv injection.
+  local before_t9_count
+  before_t9_count="$(count_audit_rows admin-1358 "$action")"
+  assert_hook_verdict \
+    "T9-r3 trailing --exec after quoted here-string" \
+    admin-1358 \
+    "bash bridge-auth.sh claude-token add --stdin --id pool-a <<< 'sk-ant-o-real' --exec evil" \
+    "DENY"
+  assert_hook_verdict \
+    "T9-r3 trailing --id traversal after quoted here-string" \
+    admin-1358 \
+    "bash bridge-auth.sh claude-token add --stdin --id pool-a <<< 'sk-ant-o-real' --id ../bad" \
+    "DENY"
+  local after_t9_count
+  after_t9_count="$(count_audit_rows admin-1358 "$action")"
+  if (( after_t9_count == before_t9_count )); then
+    smoke_log "ok: T9-r3 trailing-argv shapes did NOT emit exemption audit row (before=${before_t9_count} after=${after_t9_count})"
+  else
+    smoke_fail \
+      "T9-r3 leakage: trailing-argv shape emitted exemption audit (before=${before_t9_count} after=${after_t9_count})"
+  fi
+
   # T8 — argv slug carrying the credential prefix (operator-id-style
   # smuggling) must also be redacted from the audit log.
   local before_t8

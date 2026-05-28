@@ -247,6 +247,37 @@ def main() -> int:
             "admin-1358",
             False,
         ),
+        # --- Codex r3 BLOCKING: trailing argv after the here-string /
+        # heredoc envelope was not validated. Previous helper cut argv
+        # at the first heredoc/here-string opener, so `... <<< 'token'
+        # --exec evil` slid past `_validate_auth_add_args`. Fix:
+        # `_admin_routine_argv_suffix` strips the entire heredoc/
+        # here-string envelope from the BODY-STRIPPED scan surface, so
+        # both pre-body AND post-body flags flow through the allowlist.
+        (
+            "r3 trailing --exec after quoted here-string",
+            "bash bridge-auth.sh claude-token add --stdin --id pool-a <<< 'sk-ant-o-real' --exec evil",
+            "admin-1358",
+            False,
+        ),
+        (
+            "r3 trailing --id traversal after quoted here-string",
+            "bash bridge-auth.sh claude-token add --stdin --id pool-a <<< 'sk-ant-o-real' --id ../bad",
+            "admin-1358",
+            False,
+        ),
+        (
+            "r3 trailing positional after heredoc",
+            "bash bridge-auth.sh claude-token add --stdin <<EOF\nbody\nEOF positional-arg",
+            "admin-1358",
+            False,
+        ),
+        (
+            "r3 valid flag both before AND after here-string",
+            "bash bridge-auth.sh claude-token add --stdin --id pool-a <<< 'sk-ant-o-real' --activate",
+            "admin-1358",
+            True,
+        ),
     ]
 
     failures: list[str] = []
