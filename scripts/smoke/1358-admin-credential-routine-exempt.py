@@ -524,12 +524,299 @@ def main() -> int:
                     "no command text in any form"
                 )
 
+    # Codex r2 BLOCKING (r3, 2026-05-29) — env-roster mismatch deny path
+    # leaked the token in the audit row. The audit-HASHING decision must
+    # be decoupled from the role gate: `_should_hash_credential_routine_audit`
+    # returns True for ANY command matching the sanctioned credential-
+    # routine SHAPE — regardless of admin / role / env-roster agreement —
+    # so the deny row's command summary is hashed even when the carve-out
+    # correctly denied a spoofed / mismatched caller. The role gate
+    # (`_is_admin_credential_routine`) still controls ALLOW vs DENY.
+    should_hash = module._should_hash_credential_routine_audit
+    is_admin_routine = module._is_admin_credential_routine
+    # Force an env-roster MISMATCH state: env asserts admin, roster says
+    # ops. `_is_admin_credential_routine` must be False (deny), but
+    # `_should_hash_credential_routine_audit` must be True (hash anyway).
+    os.environ["BRIDGE_ADMIN_AGENT_ID"] = "admin-1358"
+    (admin_home / "SESSION-TYPE.md").write_text("- session type: ops\n")
+    hash_cases: list[tuple[str, str, bool]] = [
+        # (label, command, expected _should_hash_credential_routine_audit)
+        (
+            "shape-only hash: bare sanctioned prefix",
+            "bash bridge-auth.sh claude-token add --stdin",
+            True,
+        ),
+        (
+            "shape-only hash: here-string token body (env-roster mismatch)",
+            "bash bridge-auth.sh claude-token add --stdin --id pool-a "
+            "<<< 'sk-ant-o-envroster-canary-1358'",
+            True,
+        ),
+        (
+            "shape-only hash: heredoc token body",
+            "bash bridge-auth.sh claude-token add --stdin <<EOF\nsk-ant-o-x\nEOF\n",
+            True,
+        ),
+        (
+            "shape-only hash: NON-sanctioned shape (&& chain) -> no hash",
+            "bash bridge-auth.sh claude-token add --stdin && echo sk-ant-o-x",
+            False,
+        ),
+        (
+            "shape-only hash: NON-sanctioned shape (missing --stdin) -> no hash",
+            "bash bridge-auth.sh claude-token add --id pool-a",
+            False,
+        ),
+        (
+            "shape-only hash: empty command -> no hash",
+            "",
+            False,
+        ),
+    ]
+    hash_decouple_ok = True
+    for label, cmd, want in hash_cases:
+        try:
+            got = bool(should_hash(cmd))
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"  FAIL  [{label}] raised {type(exc).__name__}: {exc}")
+            hash_decouple_ok = False
+            continue
+        if got != want:
+            failures.append(
+                f"  FAIL  [{label}] _should_hash_credential_routine_audit({cmd!r}) "
+                f"= {got}, want {want}"
+            )
+            hash_decouple_ok = False
+        else:
+            print(f"  PASS  [{label}]")
+    # Decoupling teeth: the env-roster-mismatch token-bearing command
+    # hashes (True) even though the role gate denies (False).
+    mismatch_cmd = (
+        "bash bridge-auth.sh claude-token add --stdin --id pool-a "
+        "<<< 'sk-ant-o-envroster-canary-1358'"
+    )
+    role_gate = bool(is_admin_routine(mismatch_cmd, "admin-1358"))
+    hash_gate = bool(should_hash(mismatch_cmd))
+    if role_gate is not False:
+        failures.append(
+            "  FAIL  [hash-decouple] _is_admin_credential_routine should DENY "
+            f"on env-roster mismatch, got {role_gate}"
+        )
+        hash_decouple_ok = False
+    if hash_gate is not True:
+        failures.append(
+            "  FAIL  [hash-decouple] _should_hash_credential_routine_audit should "
+            f"HASH on env-roster mismatch, got {hash_gate}"
+        )
+        hash_decouple_ok = False
+    if hash_decouple_ok:
+        print(
+            "  PASS  [hash-decouple] env-roster mismatch: role gate DENIES, "
+            "audit hashing still fires (token kept out of audit log)"
+        )
+
+    # Codex r2 BLOCKING (r3, 2026-05-29) — broader leak. The sanctioned
+    # routine shape is NOT the only Bash command that can carry an OAuth
+    # token into an audit summary. A bare `echo sk-ant-o-…` (or any
+    # command naming one of the five credential markers) is denied by
+    # `_raw_mentions_claude_credentials` but is not the routine shape, so
+    # the shape-only scrub missed it and the raw token leaked into the
+    # `agent_tool_denied` summary. `_bash_audit_summary_needs_hashing`
+    # hashes on shape-match OR any credential marker.
+    needs_hash = module._bash_audit_summary_needs_hashing
+    nonshape_canary = "sk-" + "ant-o-" + "nonshape-canary-1358"
+    broad_cases: list[tuple[str, str, bool]] = [
+        ("broad hash: bare echo sk-ant-o (non-shape marker)",
+         "echo " + nonshape_canary, True),
+        ("broad hash: cat credentials.json path pair",
+         "cat ~/." + "claude/." + "credentials.json", True),
+        ("broad hash: OAuth token env var name",
+         "echo $CLAUDE_CODE_" + "OAUTH_TOKEN", True),
+        ("broad hash: launch-secrets env basename",
+         "cat ~/.agent-bridge/shared/launch-" + "secrets.env", True),
+        ("broad hash: token-registry json basename",
+         "cat claude-" + "oauth-tokens.json", True),
+        ("broad hash: sanctioned routine shape still True",
+         "bash bridge-auth.sh claude-token add --stdin --id pool-a", True),
+        ("broad hash: non-credential command -> no hash",
+         "ls -la /tmp && git status", False),
+        ("broad hash: empty command -> no hash", "", False),
+    ]
+    broad_ok = True
+    for label, cmd, want in broad_cases:
+        try:
+            got = bool(needs_hash(cmd))
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"  FAIL  [{label}] raised {type(exc).__name__}: {exc}")
+            broad_ok = False
+            continue
+        if got != want:
+            failures.append(
+                f"  FAIL  [{label}] _bash_audit_summary_needs_hashing({cmd!r}) "
+                f"= {got}, want {want}"
+            )
+            broad_ok = False
+        else:
+            print(f"  PASS  [{label}]")
+    if broad_ok:
+        print(
+            "  PASS  [broad-hash] credential-marker (non-shape) Bash summaries "
+            "hash; non-credential commands keep forensic detail"
+        )
+
+    # Restore default admin state for any subsequent assertions.
+    (admin_home / "SESSION-TYPE.md").write_text("- session type: admin\n")
+
+    # Codex r2 BLOCKING (r3, 2026-05-29) — second leak vector in the
+    # sibling `permission_escalation.py` hook. It fires on
+    # PermissionDenied (which the credential-routine deny triggers) and
+    # previously put the raw Bash command through `sanitize_text`, whose
+    # `openai_key` pattern does NOT match the hyphenated `sk-ant-o-…`
+    # OAuth shape — so the token leaked into the `permission_escalation_*`
+    # audit rows AND the `[PERMISSION]` admin-task body. Verify the
+    # hash-only short-circuit seals it. Credential substrings are
+    # reconstructed at runtime so this smoke file does not carry the
+    # literal markers (which the controller's own guard would block).
+    perm_path = repo_root / "hooks" / "permission_escalation.py"
+    perm_spec = importlib.util.spec_from_file_location(
+        "permission_escalation_1358", perm_path
+    )
+    perm_ok = True
+    if perm_spec is None or perm_spec.loader is None:
+        failures.append(f"  FAIL  [perm-esc] cannot load {perm_path}")
+        perm_ok = False
+    else:
+        perm_mod = importlib.util.module_from_spec(perm_spec)
+        perm_spec.loader.exec_module(perm_mod)
+        sk_canary = "sk-" + "ant-o-" + "permesc-canary-1358"
+        oauth_var = "CLAUDE_CODE_" + "OAUTH_TOKEN"
+        cred_pair_cmd = "cat ~/." + "claude/." + "credentials.json"
+        launch_cmd = "cat ~/.agent-bridge/shared/launch-" + "secrets.env"
+        registry_cmd = "cat claude-" + "oauth-tokens.json"
+        routine_cmd = (
+            "bash bridge-auth.sh claude-token add --stdin --id pool-a "
+            "<<< '" + sk_canary + "'"
+        )
+        # (a) credential-routine command -> hash-only, token absent.
+        out = perm_mod.redacted_summary_text(
+            "admin-1358", "Bash", {"command": routine_cmd, "description": ""}
+        )
+        if sk_canary in out or ("sk-" + "ant-o") in out:
+            failures.append(
+                f"  FAIL  [perm-esc] token leaked into redacted summary: {out}"
+            )
+            perm_ok = False
+        if not re.search(r'"command_sha256": "[0-9a-f]{64}"', out):
+            failures.append(
+                f"  FAIL  [perm-esc] credential command not hashed: {out}"
+            )
+            perm_ok = False
+        # (b) each of the other four markers also triggers hash-only.
+        for marker_cmd in (
+            "echo $" + oauth_var,
+            cred_pair_cmd,
+            launch_cmd,
+            registry_cmd,
+        ):
+            o = perm_mod.redacted_summary_text(
+                "admin-1358", "Bash", {"command": marker_cmd, "description": ""}
+            )
+            if "command_sha256" not in o:
+                failures.append(
+                    f"  FAIL  [perm-esc] marker not hashed: {marker_cmd!r} -> {o}"
+                )
+                perm_ok = False
+        # (c) a non-credential command keeps its raw forensic summary.
+        o2 = perm_mod.redacted_summary_text(
+            "admin-1358", "Bash", {"command": "ls -la /tmp", "description": "list"}
+        )
+        if "ls -la /tmp" not in o2 or "command_sha256" in o2:
+            failures.append(
+                f"  FAIL  [perm-esc] non-credential command wrongly altered: {o2}"
+            )
+            perm_ok = False
+        # (d) non-Bash tool (Grep) naming the token: the sk-ant-o run must
+        # be redacted (sanitize_text misses it). Codex r2 r3 surface 3.
+        grep_canary = "sk-" + "ant-o-" + "permesc-grep-1358"
+        og = perm_mod.redacted_summary_text(
+            "user-1358", "Grep", {"pattern": grep_canary}
+        )
+        if grep_canary in og or ("sk-" + "ant-o-") in og:
+            failures.append(
+                f"  FAIL  [perm-esc] non-Bash Grep token leaked: {og}"
+            )
+            perm_ok = False
+        # (e) non-Bash non-credential keeps forensic detail.
+        op = perm_mod.redacted_summary_text(
+            "user-1358", "Read", {"file_path": "/tmp/normal/file.py"}
+        )
+        if "/tmp/normal/file.py" not in op:
+            failures.append(
+                f"  FAIL  [perm-esc] non-Bash non-credential over-redacted: {op}"
+            )
+            perm_ok = False
+        if perm_ok:
+            print(
+                "  PASS  [perm-esc] PermissionDenied hook redacts credential-bearing "
+                "Bash (hash) + non-Bash (token-value) summaries; keeps non-cred detail"
+            )
+
+    # Codex r2 BLOCKING (r3, 2026-05-29) — token-VALUE redaction for the
+    # tool-policy surfaces that keep raw text: the admin read-intent
+    # ALLOW audit row and the non-Bash deny summary. A credential FILE
+    # PATH is a wanted forensic anchor; a token-shaped VALUE must not
+    # survive. `_redact_credential_token_values` collapses `sk-ant-o…`
+    # runs to `sk-ant-o<REDACTED>` while keeping the surrounding path /
+    # pattern structure.
+    redact = module._redact_credential_token_values
+    redact_summary = module._redact_credential_summary
+    tv_canary = "sk-" + "ant-o-" + "value-canary-1358"
+    tv_ok = True
+    # (a) bare token run -> redacted prefix.
+    r1 = redact("echo " + tv_canary)
+    if tv_canary in r1 or "<REDACTED>" not in r1:
+        failures.append(f"  FAIL  [token-value] bare token not redacted: {r1}")
+        tv_ok = False
+    # (b) credential PATH preserved, token VALUE inside it redacted.
+    path_with_token = "/home/a/." + "claude/" + tv_canary + ".json"
+    r2 = redact(path_with_token)
+    if tv_canary in r2:
+        failures.append(f"  FAIL  [token-value] token survived in path: {r2}")
+        tv_ok = False
+    if "/home/a/." + "claude/" not in r2:
+        failures.append(f"  FAIL  [token-value] path structure lost: {r2}")
+        tv_ok = False
+    # (c) summary dict: string values redacted, non-strings intact.
+    summ = redact_summary({"pattern": tv_canary, "count": 3, "file_path": "/tmp/x"})
+    if tv_canary in json.dumps(summ):
+        failures.append(f"  FAIL  [token-value] summary value not redacted: {summ}")
+        tv_ok = False
+    if summ.get("count") != 3 or summ.get("file_path") != "/tmp/x":
+        failures.append(f"  FAIL  [token-value] summary over-redacted: {summ}")
+        tv_ok = False
+    # (d) non-credential text untouched.
+    r3 = redact("grep -rn 'TODO' src/")
+    if r3 != "grep -rn 'TODO' src/":
+        failures.append(f"  FAIL  [token-value] non-credential text altered: {r3}")
+        tv_ok = False
+    if tv_ok:
+        print(
+            "  PASS  [token-value] sk-ant-o runs redacted in raw-text audit "
+            "surfaces; paths / non-credential text preserved"
+        )
+
     if failures:
         print(f"\n{len(failures)} failure(s):", file=sys.stderr)
         for f in failures:
             print(f, file=sys.stderr)
         return 1
-    total = len(cases) + len(strict_cases) + 1 + 1  # cases + strict + T6-teeth + audit-schema
+    # cases + strict + T6-teeth + audit-schema + hash_cases
+    # + hash-decouple-teeth + broad_cases + broad-hash + perm-esc
+    # + token-value
+    total = (
+        len(cases) + len(strict_cases) + 1 + 1 + len(hash_cases) + 1
+        + len(broad_cases) + 1 + 1 + 1
+    )
     print(
         f"\n[smoke:1358-admin-credential-routine-exempt] "
         f"all {total} unit cases passed"

@@ -349,18 +349,31 @@ def _emit_admin_credential_read_allowed(
         "tool": tool,
         "surface": surface,
     }
+    # Codex r2 BLOCKING (r3, 2026-05-29, #1358): an admin read-intent
+    # command can carry a raw OAuth token (e.g. `echo sk-ant-o-…`
+    # classifies as read-intent and is ALLOWED here). The raw `sample`
+    # and `summary` would persist the token in this allow row. Redact
+    # token-shaped VALUES while keeping the path / pattern structure as
+    # the forensic anchor (a credential file PATH is acceptable to keep;
+    # a token VALUE is not).
     if sample:
-        detail["sample"] = truncate_text(sample, 200)
+        detail["sample"] = _redact_credential_token_values(
+            truncate_text(sample, 200)
+        )
     # Mirror the deny-row `summary` field. Prefer the structured
     # `tool_input_summary` shape when caller has the full tool_input;
     # otherwise synthesize a minimal Bash summary from `sample` so the
     # audit row still carries the structured field deny consumers
     # expect.
     if tool_input is not None:
-        detail["summary"] = tool_input_summary(tool, tool_input)
+        detail["summary"] = _redact_credential_summary(
+            tool_input_summary(tool, tool_input)
+        )
     elif sample and tool == "Bash":
         detail["summary"] = {
-            "command": truncate_text(sample, 240),
+            "command": _redact_credential_token_values(
+                truncate_text(sample, 240)
+            ),
             "description": "",
         }
     write_audit("agent_admin_credential_read_allowed", agent or "unknown", detail)
@@ -2160,6 +2173,52 @@ def _credential_routine_command_sha256(text: str) -> str:
     ).hexdigest()
 
 
+# Codex r2 BLOCKING (r3, 2026-05-29, #1358) — token-VALUE redaction for
+# the audit surfaces that legitimately keep raw text (admin read-intent
+# allow rows and non-Bash deny / escalation summaries, where a credential
+# FILE PATH is a wanted forensic anchor but a token-shaped VALUE must not
+# survive). The hash-only scrub on Bash summaries handles the
+# credential-routine command; these surfaces instead need surgical
+# removal of the OAuth token run while preserving the surrounding path /
+# pattern structure.
+#
+# The OAuth setup-token prefix is `sk-ant-o`; tokens continue with
+# `[A-Za-z0-9_-]`. Collapse the run to the prefix + `<REDACTED>`.
+_CREDENTIAL_TOKEN_VALUE_RE = re.compile(r"sk-ant-o[A-Za-z0-9_-]*")
+
+
+def _redact_credential_token_values(text: str) -> str:
+    """Redact OAuth token runs (`sk-ant-o…`) from *text*, keep structure.
+
+    Surgical, value-only redaction: replaces every `sk-ant-o…` run with
+    `sk-ant-o<REDACTED>` so a credential path / pattern that merely
+    NAMES the token retains its forensic shape (the path basename, the
+    grep pattern skeleton) while the token bytes themselves never land
+    in an audit row or queued task body. Used by the admin read-intent
+    allow audit and the non-Bash deny summary, where a hash-only
+    substitution would discard the wanted path anchor.
+    """
+    return _CREDENTIAL_TOKEN_VALUE_RE.sub("sk-ant-o<REDACTED>", text or "")
+
+
+def _redact_credential_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    """Return *summary* with every string value token-value-redacted.
+
+    Applied to the structured ``summary`` block of audit rows that keep
+    raw (non-hash) text. Each string field is passed through
+    :func:`_redact_credential_token_values`; non-string values are left
+    intact. Does not mutate the input dict.
+    """
+    return {
+        key: (
+            _redact_credential_token_values(value)
+            if isinstance(value, str)
+            else value
+        )
+        for key, value in summary.items()
+    }
+
+
 def _credential_routine_hash_only_summary(text: str) -> dict[str, Any]:
     """Return a hash-only summary block for the deny-audit `detail.summary`.
 
@@ -2347,9 +2406,47 @@ def _is_admin_credential_routine(text: str, agent: str) -> bool:
     Returns False (NOT raising) on any malformed shape so the substring
     deny stays in force. Skipping the deny on a malformed shape would
     be a security regression — fail closed.
+
+    Role gate vs shape gate (codex r2 BLOCKING, 2026-05-29): the
+    ALLOW-vs-DENY decision needs BOTH the strict env+roster admin
+    agreement AND the sanctioned command shape. The shape match alone
+    is factored into :func:`_credential_routine_shape_matches` so the
+    AUDIT-HASHING decision can reuse it WITHOUT the role gate — a
+    spoofed-env / env-roster-mismatch caller still has its denial-row
+    summary hashed (see :func:`_should_hash_credential_routine_audit`)
+    even though the carve-out correctly denies the command.
     """
     if not _is_admin_credential_routine_strict_agreement(agent):
         return False
+    return _credential_routine_shape_matches(text)
+
+
+def _credential_routine_shape_matches(text: str) -> bool:
+    """True iff *text* matches the sanctioned credential-routine SHAPE.
+
+    Shape-only gate — NO role / admin / env-roster check. Factored out
+    of :func:`_is_admin_credential_routine` (codex r2 BLOCKING,
+    2026-05-29) so two callers can share the exact same shape match:
+
+    - :func:`_is_admin_credential_routine` ANDs this with the strict
+      env+roster admin agreement to decide ALLOW vs DENY of the
+      substring-deny carve-out.
+    - :func:`_should_hash_credential_routine_audit` uses this ALONE to
+      decide whether an audit row's command summary must be hashed.
+      A command whose shape matches the credential routine carries an
+      OAuth token in its here-string / heredoc body even when the
+      caller is NOT admin (env-roster mismatch, spoofed env). In that
+      case the carve-out denies (correct) but the generic
+      ``agent_tool_denied`` / ``agent_tool_use`` row would otherwise
+      persist the raw token in ``detail.summary.command``. Hashing the
+      audit summary on shape match alone — independent of the role
+      gate — closes that leak (fail closed: hash whenever the token-
+      bearing shape is present).
+
+    The full shape contract is documented on
+    :func:`_is_admin_credential_routine`. Returns False (NOT raising)
+    on any malformed shape.
+    """
     if not text:
         return False
     stripped = text.lstrip()
@@ -2420,6 +2517,73 @@ def _is_admin_credential_routine(text: str, agent: str) -> bool:
     if not _validate_auth_add_args(tokens):
         return False
     return True
+
+
+def _should_hash_credential_routine_audit(text: str) -> bool:
+    """True iff an audit row for *text* must carry a hash-only command summary.
+
+    Codex r2 BLOCKING (2026-05-29) — env-roster-mismatch deny path leaks
+    the token in the audit row.
+
+    Direct repro at head c3dd96e: a non-admin / env-roster-mismatch
+    caller running ``bash bridge-auth.sh claude-token add --stdin --id
+    pool-a <<< 'sk-ant-o…'`` is correctly DENIED by the substring guard
+    (``_is_admin_credential_routine`` returns False because the strict
+    env+roster admin agreement fails). But the generic
+    ``agent_tool_denied`` audit row's summary scrub was gated on the
+    SAME ``_is_admin_credential_routine`` predicate, so the scrub did
+    NOT fire and ``detail.summary.command`` persisted the raw token in
+    clear.
+
+    Decoupling the two decisions:
+
+    - ``_is_admin_credential_routine`` (role gate AND shape gate)
+      controls ALLOW vs DENY of the substring-deny carve-out.
+    - This predicate (shape gate ONLY, via
+      :func:`_credential_routine_shape_matches`) controls AUDIT
+      HASHING. It returns True for ANY command whose shape matches the
+      sanctioned credential routine — regardless of admin / role /
+      env-roster agreement — because such a command carries an OAuth
+      token in its here-string / heredoc body whether or not the
+      caller is a verified admin. Hashing the audit summary on shape
+      match alone is fail-closed: the token never lands in the audit
+      log on either the ALLOW (exempted) path or the DENY (carve-out
+      refused) path.
+    """
+    return _credential_routine_shape_matches(text)
+
+
+def _bash_audit_summary_needs_hashing(text: str) -> bool:
+    """True iff a Bash command's audit summary must be hashed (not raw).
+
+    Codex r2 BLOCKING (r3, 2026-05-29, #1358) — broader leak. The
+    sanctioned-routine shape (:func:`_should_hash_credential_routine_audit`)
+    is NOT the only Bash command whose audit summary can carry a Claude
+    OAuth token. ``_raw_mentions_claude_credentials`` denies ANY Bash
+    text containing one of the five credential markers (``sk-ant-o``,
+    ``.credentials.json`` + ``.claude``, ``CLAUDE_CODE_OAUTH_TOKEN``,
+    ``launch-secrets.env``, ``claude-oauth-tokens.json``) — e.g. a bare
+    ``echo sk-ant-o-…`` from any agent. That command is denied, but the
+    ``agent_tool_denied`` row's ``detail.summary.command`` previously
+    persisted the raw token because the scrub only fired on the
+    sanctioned routine shape.
+
+    Hash the Bash audit summary whenever EITHER condition holds:
+
+    1. the command matches the sanctioned credential-routine shape
+       (:func:`_should_hash_credential_routine_audit`); or
+    2. the command's raw text carries any Claude credential marker
+       (:func:`_raw_mentions_claude_credentials`).
+
+    Fail-closed: any credential-bearing Bash command — sanctioned shape
+    or not, allowed or denied — gets a hash-only audit summary so the
+    token never lands in the audit log. Non-credential commands keep
+    their raw forensic ``command`` summary.
+    """
+    return (
+        _should_hash_credential_routine_audit(text)
+        or _raw_mentions_claude_credentials(text)
+    )
 
 
 def _strip_heredoc_and_herestring_body(text: str) -> str:
@@ -3121,6 +3285,15 @@ def _write_system_config_audit_row(
     where a sanctioned-shape command also trips the SYSTEM_CONFIG or
     ROSTER_LOCAL deny — `agent_tool_denied` already gets the same
     scrub upstream, but this audit row is independent.
+
+    Codex r2 BLOCKING (r3, 2026-05-29): the scrub gate is
+    :func:`_bash_audit_summary_needs_hashing` (shape-match OR any
+    credential marker), NOT :func:`_is_admin_credential_routine`
+    (role+shape). An env-roster mismatch caller's sanctioned-shape
+    command — or any non-shape Bash command that merely carries a
+    credential marker — is denied yet still carries the token; hashing
+    on the broader gate keeps the token out of this row regardless of
+    whether the carve-out allowed or denied.
     """
     if target_path is None:
         path_str = ""
@@ -3130,7 +3303,7 @@ def _write_system_config_audit_row(
         before = _path_sha256(target_path)
     if tool_name == "Bash":
         bash_command = str(tool_input.get("command") or "")
-        if _is_admin_credential_routine(bash_command, agent):
+        if _bash_audit_summary_needs_hashing(bash_command):
             operation = (
                 f"command_sha256={_credential_routine_command_sha256(bash_command)}"
             )
@@ -3263,16 +3436,41 @@ def handle_pretool(payload: dict[str, Any], agent: str) -> int:
         # `detail.summary.command` via :func:`tool_input_summary`.
         # Substitute the hash-only summary so the audit log NEVER
         # persists the OAuth token, regardless of which deny gate the
-        # carve-out shape ultimately tripped. The substitution is
-        # gated on the same predicate that emits the exemption row
-        # (`_is_admin_credential_routine`), so non-sanctioned shapes
-        # keep their existing forensic detail.
+        # carve-out shape ultimately tripped.
+        #
+        # Codex r2 BLOCKING (r3, 2026-05-29): the scrub gate is
+        # :func:`_bash_audit_summary_needs_hashing` (sanctioned shape OR
+        # any credential marker), NOT :func:`_is_admin_credential_routine`
+        # (role+shape). Two leaks this closes:
+        #   1. env-roster MISMATCH: `BRIDGE_ADMIN_AGENT_ID` set but the
+        #      agent's SESSION-TYPE.md is not `admin`. The carve-out
+        #      correctly DENIES via the substring guard, but the deny
+        #      row's scrub was gated on the role+shape predicate — so it
+        #      did NOT fire and the raw token landed in summary.command.
+        #   2. NON-shape credential mention: a bare `echo sk-ant-o-…`
+        #      (or any command naming a credential marker) is denied by
+        #      `_raw_mentions_claude_credentials` but is not the
+        #      sanctioned routine shape, so the shape-only scrub missed
+        #      it and the raw token leaked into the deny row.
+        # Hashing on the broader gate keeps the token out of the audit
+        # log for any credential-bearing Bash command. Non-credential
+        # commands keep their forensic `command` detail.
+        #
+        # Codex r2 BLOCKING (r3, 2026-05-29): non-Bash tools (Grep
+        # `pattern`, Read/Write `file_path`, etc.) can also carry a
+        # token-shaped VALUE that `tool_input_summary` would otherwise
+        # persist raw (e.g. `Grep pattern=sk-ant-o-…`). The Bash branch
+        # hashes the whole command; the non-Bash branch instead redacts
+        # only the token-shaped VALUES so a credential FILE PATH stays
+        # as a forensic anchor while the token bytes never survive.
         if tool_name == "Bash":
             bash_command = str(tool_input.get("command") or "")
-            if _is_admin_credential_routine(bash_command, agent):
+            if _bash_audit_summary_needs_hashing(bash_command):
                 detail["summary"] = _credential_routine_hash_only_summary(
                     bash_command
                 )
+        elif isinstance(detail.get("summary"), dict):
+            detail["summary"] = _redact_credential_summary(detail["summary"])
         write_audit("agent_tool_denied", agent or "unknown", detail)
         # Both the generic system-config deny and the more-specific
         # roster-local deny (codex r1 #341 CP2) are protected-path
@@ -3313,15 +3511,28 @@ def handle_posttool_common(payload: dict[str, Any], agent: str, action: str) -> 
     # writer that touches the same `tool_input["command"]` text. Apply
     # the same hash-only substitution here so the OAuth token never
     # lands in the audit log regardless of which hook event captured it.
-    # Predicate identical to the exemption-emit gate
-    # (`_is_admin_credential_routine`) so non-sanctioned Bash shapes
-    # keep their existing forensic detail.
+    #
+    # Codex r2 BLOCKING (r3, 2026-05-29): the scrub gate is
+    # :func:`_bash_audit_summary_needs_hashing` (sanctioned shape OR any
+    # credential marker), NOT :func:`_is_admin_credential_routine`
+    # (role+shape). A PostToolUse row can fire for an env-roster-mismatch
+    # caller whose sanctioned-shape command was NOT exempted (PreToolUse
+    # denied), or for any non-shape Bash command that merely names a
+    # credential marker, with the token still riding in
+    # `tool_input["command"]`; hashing on the broader gate keeps the
+    # token out of this row too. Non-credential Bash commands keep their
+    # existing forensic detail.
+    # Non-Bash tools (Grep `pattern`, Read/Write `file_path`, etc.) can
+    # carry token-shaped VALUES too — redact those out of the PostToolUse
+    # summary the same way the deny path does (codex r2 BLOCKING r3).
     if tool_name == "Bash":
         bash_command = str(tool_input.get("command") or "")
-        if _is_admin_credential_routine(bash_command, agent):
+        if _bash_audit_summary_needs_hashing(bash_command):
             detail["summary"] = _credential_routine_hash_only_summary(
                 bash_command
             )
+    elif isinstance(detail.get("summary"), dict):
+        detail["summary"] = _redact_credential_summary(detail["summary"])
     target_agent = detect_target_agent(tool_name, tool_input, agent)
     if target_agent:
         detail["target_agent"] = target_agent

@@ -71,6 +71,24 @@ write_bash_payload() {
     >"$target"
 }
 
+# PreToolUse payload for a non-Bash Grep tool (used by T16 to exercise
+# the non-Bash credential-deny summary token-value redaction).
+write_grep_payload() {
+  local target="$1"
+  local pattern="$2"
+  local esc
+  esc="$(json_escape "$pattern")"
+  printf '%s\n' \
+    '{' \
+    '  "hook_event_name": "PreToolUse",' \
+    '  "tool_name": "Grep",' \
+    "  \"tool_input\": {\"pattern\": \"${esc}\"}," \
+    "  \"tool_use_id\": \"smoke-1358-$RANDOM\"," \
+    '  "session_id": "smoke-session"' \
+    '}' \
+    >"$target"
+}
+
 run_pretool_hook() {
   # Codex r1 BLOCKING #2 (2026-05-29): the credential carve-out's
   # admin check is strict-agreement — env BRIDGE_ADMIN_AGENT_ID AND
@@ -447,6 +465,46 @@ main() {
     smoke_fail \
       "T11 leakage: env-spoof shape emitted exemption audit (before=${before_t11} after=${after_t11})"
   fi
+  # T11c — Codex r2 BLOCKING (r3, 2026-05-29) sealed: the env-roster
+  # MISMATCH deny path itself leaked the token. The carve-out denies
+  # (T11 above), but the generic `agent_tool_denied` row's summary
+  # scrub was gated on the role+shape predicate
+  # (`_is_admin_credential_routine`) which returns False on env-roster
+  # mismatch — so the scrub did NOT fire and the raw
+  # `<<< 'sk-ant-o-canary-t11'` body landed in `detail.summary.command`.
+  # The fix swaps that gate for the shape-only
+  # `_should_hash_credential_routine_audit`, so the deny row is hashed
+  # whenever the token-bearing shape is present regardless of the role
+  # gate. Verify:
+  #   (a) the T11 token canary does NOT appear ANYWHERE in the audit log;
+  #   (b) the deny row's `detail.summary` is the hash-only form
+  #       (`command_sha256` 64-char hex, no raw `command` / `description`).
+  if grep -q "sk-ant-o-canary-t11" "$audit"; then
+    smoke_fail \
+      "T11c token leakage: env-roster-mismatch deny row leaked 'sk-ant-o-canary-t11' into audit log: $(grep 'sk-ant-o-canary-t11' "$audit")"
+  else
+    smoke_log "ok: T11c hash-only deny — 'sk-ant-o-canary-t11' NOT in audit log on env-roster mismatch"
+  fi
+  local last_t11_deny_row
+  last_t11_deny_row="$(grep '"action": "agent_tool_denied"' "$audit" | grep '"target": "admin-1358"' | tail -1)"
+  if [[ -z "$last_t11_deny_row" ]]; then
+    smoke_fail "T11c: cannot locate last agent_tool_denied row for admin-1358"
+  fi
+  if printf '%s' "$last_t11_deny_row" | grep -Eq '"command_sha256": "[0-9a-f]{64}"'; then
+    smoke_log "ok: T11c deny summary — command_sha256 present and 64-char hex"
+  else
+    smoke_fail "T11c deny summary: command_sha256 missing or wrong format — row=${last_t11_deny_row}"
+  fi
+  if printf '%s' "$last_t11_deny_row" | grep -q '"command":'; then
+    smoke_fail "T11c deny summary: raw 'command' field present in env-roster-mismatch deny row — row=${last_t11_deny_row}"
+  else
+    smoke_log "ok: T11c deny summary — no raw 'command' field in agent_tool_denied row"
+  fi
+  if printf '%s' "$last_t11_deny_row" | grep -q '"description":'; then
+    smoke_fail "T11c deny summary: raw 'description' field present in env-roster-mismatch deny row — row=${last_t11_deny_row}"
+  else
+    smoke_log "ok: T11c deny summary — no raw 'description' field in agent_tool_denied row"
+  fi
   # T11b — env unset (or pointing elsewhere) + SESSION-TYPE.md=admin
   # for the agent: roster alone is not enough. Restore admin
   # SESSION-TYPE.md for admin-1358 and point env at a different id.
@@ -673,6 +731,72 @@ main() {
     smoke_fail "T14b posttool-failure summary: raw 'command' field present — row=${last_t14b_row}"
   else
     smoke_log "ok: T14b posttool-failure summary — no raw 'command' field"
+  fi
+
+  # T15 — Codex r2 BLOCKING (r3, 2026-05-29) broader leak: a NON-shape
+  # credential mention. A bare `echo sk-ant-o-…` from a non-admin agent
+  # is denied by `_raw_mentions_claude_credentials` but is NOT the
+  # sanctioned routine shape, so the shape-only scrub missed it and the
+  # raw token leaked into the `agent_tool_denied` summary. The fix gate
+  # `_bash_audit_summary_needs_hashing` hashes on any credential marker,
+  # not just the routine shape. Verify the deny row is hash-only and the
+  # token canary is absent from the entire audit log.
+  # Pass admin id = admin-1358 (NOT user-1358) so user-1358 is a genuine
+  # non-admin. Otherwise the assert_hook_verdict default admin_id=$agent
+  # would make user-1358 env-asserted admin, and `echo` is read-intent,
+  # so the admin-credential-read carve-out would ALLOW it (masking the
+  # non-shape leak this test targets).
+  local t15_canary='sk-ant-o-nonshape-canary-1358'
+  assert_hook_verdict \
+    "T15 non-admin bare echo sk-ant-o (non-shape credential mention)" \
+    user-1358 \
+    "echo ${t15_canary}" \
+    "DENY" \
+    "admin-1358"
+  if grep -q "nonshape-canary-1358" "$audit"; then
+    smoke_fail \
+      "T15 token leakage: non-shape credential mention leaked '${t15_canary}' into audit log: $(grep 'nonshape-canary-1358' "$audit")"
+  else
+    smoke_log "ok: T15 hash-only deny — '${t15_canary}' NOT in audit log (non-shape marker)"
+  fi
+  local last_t15_row
+  last_t15_row="$(grep '"action": "agent_tool_denied"' "$audit" | grep '"target": "user-1358"' | tail -1)"
+  if [[ -z "$last_t15_row" ]]; then
+    smoke_fail "T15: cannot locate last agent_tool_denied row for user-1358"
+  fi
+  if printf '%s' "$last_t15_row" | grep -Eq '"command_sha256": "[0-9a-f]{64}"'; then
+    smoke_log "ok: T15 deny summary — command_sha256 present and 64-char hex"
+  else
+    smoke_fail "T15 deny summary: command_sha256 missing or wrong format — row=${last_t15_row}"
+  fi
+  if printf '%s' "$last_t15_row" | grep -q '"command":'; then
+    smoke_fail "T15 deny summary: raw 'command' field present in non-shape deny row — row=${last_t15_row}"
+  else
+    smoke_log "ok: T15 deny summary — no raw 'command' field in agent_tool_denied row"
+  fi
+
+  # T16 — Codex r2 BLOCKING (r3, 2026-05-29) NON-Bash leak: a Grep tool
+  # whose `pattern` carries the OAuth token. `tool_input_summary` returns
+  # the raw `pattern` for non-Bash tools, and the Bash hash-only scrub
+  # does not cover it. The non-Bash deny branch now token-value-redacts
+  # the summary (`_redact_credential_summary`). Drive a Grep PreToolUse
+  # payload through the real hook and verify DENY + the token canary is
+  # absent from the deny row / entire audit log.
+  local t16_canary='sk-ant-o-grep-canary-1358'
+  local t16_payload="$SMOKE_TMP_ROOT/payload-t16.json"
+  write_grep_payload "$t16_payload" "$t16_canary"
+  local t16_out
+  t16_out="$(run_pretool_hook user-1358 "$t16_payload" admin-1358)"
+  if [[ "$t16_out" == *'"permissionDecision": "deny"'* ]]; then
+    smoke_log "ok: T16 non-Bash Grep credential pattern -> DENY"
+  else
+    smoke_fail "T16: expected DENY for Grep credential pattern, got: ${t16_out:-<empty>}"
+  fi
+  if grep -q "grep-canary-1358" "$audit"; then
+    smoke_fail \
+      "T16 token leakage: non-Bash Grep deny row leaked '${t16_canary}': $(grep 'grep-canary-1358' "$audit")"
+  else
+    smoke_log "ok: T16 non-Bash deny — '${t16_canary}' NOT in audit log"
   fi
 
   smoke_log "passed"
